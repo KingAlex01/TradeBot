@@ -1,0 +1,43 @@
+simbolo,nome,tipo,alias
+ENI.MI,Eni,azione,Eni
+ENEL.MI,Enel,azione,Enel
+ISP.MI,Intesa Sanpaolo,azione,Intesa Sanpaolo
+LDO.MI,Leonardo,azione,Leonardo SpA|Leonardo S.p.A.
+UCG.MI,UniCredit,azione,UniCredit
+RACE.MI,Ferrari,azione,Ferrari
+BAMI.MI,Banco BPM,azione,Banco BPM
+PRY.MI,Prysmian,azione,Prysmian
+REY.MI,Reply,azione,Reply SpA|Reply S.p.A.
+SAP.DE,SAP,azione,SAP SE|SAP stock
+ASML.AS,ASML,azione,ASML
+SHEL.L,Shell,azione,Shell plc|Shell shares|Shell stock
+AIR.PA,Airbus,azione,Airbus
+7203.T,Toyota,azione,Toyota
+0700.HK,Tencent,azione,Tencent
+2330.TW,TSMC,azione,TSMC|Taiwan Semiconductor
+AAPL,Apple,azione,Apple
+MSFT,Microsoft,azione,Microsoft
+NVDA,Nvidia,azione,Nvidia
+AMD,Advanced Micro Devices,azione,Advanced Micro Devices|AMD
+TSLA,Tesla,azione,Tesla
+PLTR,Palantir,azione,Palantir
+RKLB,Rocket Lab,azione,Rocket Lab
+IONQ,IonQ,azione,IonQ
+SOFI,SoFi,azione,SoFi
+FTSEMIB.MI,FTSE MIB,indice,
+^GSPC,S&P 500,indice,
+^IXIC,Nasdaq Composite,indice,
+^STOXX50E,Euro Stoxx 50,indice,
+^N225,Nikkei 225,indice,
+^HSI,Hang Seng,indice,
+^BSESN,Sensex,indice,
+^BVSP,Bovespa,indice,
+^AXJO,ASX 200,indice,
+^VIX,VIX,volatilità,
+^TNX,Rendimento Treasury USA 10 anni,tassi,
+EURUSD=X,Euro / dollaro,cambio,
+USDJPY=X,Dollaro / yen,cambio,
+GC=F,Oro future,materia prima,
+BZ=F,Brent future,materia prima,
+BTC-EUR,Bitcoin / euro,cripto,
+ETH-EUR,Ether / euro,cripto,
