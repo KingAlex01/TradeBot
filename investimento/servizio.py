@@ -1,0 +1,345 @@
+"""Servizio senza finestra: il monitor sempre acceso su un server, comandato da Telegram.
+
+Uso:
+  python servizio.py               avvia il servizio (scansioni, avvisi, comandi Telegram)
+  python servizio.py --collega     associa la chat Telegram al bot (TELEGRAM_TOKEN richiesto)
+  python servizio.py --controlla   verifica variabili, Yahoo Finance e Telegram, poi esce
+  python servizio.py --scansione   esegue una sola scansione e ne stampa il riepilogo
+
+Variabili d'ambiente: TELEGRAM_TOKEN (obbligatoria per gli avvisi), GROQ_API_KEY, APCA_API_KEY_ID,
+APCA_API_SECRET_KEY (facoltative), TRADEBOT_DB (percorso del database), TRADEBOT_LOG (file di log).
+I comandi arrivano solo dalla chat associata. Il servizio non invia ordini: acquisti e vendite
+si fanno sul broker e si registrano qui con /compra e /vendi.
+"""
+import argparse
+import logging
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+import trend
+from avvisi_telegram import ErroreTelegram, api, associa, orario
+from momentum import REGOLA_MOMENTUM
+from motore import BASE, Motore, percorso_db
+from segnali import numero
+from statistiche import report
+
+LOG = logging.getLogger("servizio")
+LIMITE_MESSAGGIO = 3900
+
+AIUTO = """Comandi disponibili
+/stato · scansione, flussi, posizione e impostazioni
+/segnali · segnali di oggi con il loro numero
+/compra PREZZO [numero] · registra l'acquisto fatto sul broker (entro 3 minuti dal segnale)
+/vendi PREZZO · registra la vendita della posizione aperta
+/ignora [numero] · ignora un segnale da valutare
+/trend SIMBOLO · lettura del trend di uno strumento
+/statistiche · riepilogo delle prove
+/momentum on|off · avvisi della regola momentum o solo registro
+/limite N · massimo di avvisi al giorno (0 = tutti)
+I prezzi accettano la virgola. Il bot non invia ordini al broker."""
+
+
+def ora(t):
+    return datetime.fromtimestamp(t).strftime("%H:%M:%S") if t else "—"
+
+
+def dividi(testo, limite=LIMITE_MESSAGGIO):
+    """Divide un testo lungo in messaggi Telegram, preferibilmente a fine riga."""
+    parti = []
+    while len(testo) > limite:
+        taglio = testo.rfind("\n", 0, limite)
+        taglio = taglio if taglio > limite//2 else limite
+        parti.append(testo[:taglio])
+        testo = testo[taglio:].lstrip("\n")
+    return parti + [testo] if testo else parti
+
+
+def segnale_scelto(db, numero_segnale=None, stati=("da valutare",)):
+    segnaposti = ",".join("?"*len(stati))
+    if numero_segnale is not None:
+        return db.execute(f"SELECT * FROM segnali WHERE id=? AND manuale IN ({segnaposti})",
+                          (numero_segnale, *stati)).fetchone()
+    return db.execute(f"""SELECT * FROM segnali WHERE manuale IN ({segnaposti}) AND avvisato=1
+        ORDER BY segnale DESC, id DESC LIMIT 1""", stati).fetchone()
+
+
+def testo_stato(m, adesso):
+    db = m.diario.db
+    r = m.posizione()
+    massimo = db.execute("SELECT massimo FROM preferenze_avvisi WHERE id=1").fetchone()[0]
+    oggi = datetime.fromtimestamp(adesso).date().isoformat()
+    segnali = db.execute("SELECT COUNT(*), SUM(avvisato) FROM segnali WHERE giorno=?", (oggi,)).fetchone()
+    righe = [f"Ultima scansione {ora(m.ultima_scansione)} · {m.ultimo_stato}",
+             f"Prezzi in diretta: {m.stati_live.get('Prezzi')} · notizie: {m.stati_live.get('Notizie')}",
+             f"Segnali oggi {segnali[0]} (avvisati {segnali[1] or 0})",
+             "Momentum: " + ("avvisi" if m.diario.momentum_avvisi() else "solo registro")
+             + " · avvisi al giorno: " + (str(massimo) if massimo else "tutti"),
+             f"Groq: {m.groq.stato.get()} · {m.iex_stato}"]
+    if r:
+        righe.append(f'Posizione {r["simbolo"]} ({r["manuale"]}) · acquisto {r["acquisto"]:.4f} {r["valuta"]} '
+                     f'· obiettivo {r["acquisto"]*1.05:.4f} · soglia {r["acquisto"]*0.99:.4f}')
+    else:
+        righe.append("Nessuna posizione registrata.")
+    if m.errori_fonti:
+        righe.append("Fonti in errore: " + ", ".join(sorted(m.errori_fonti)[:8]))
+    return "\n".join(righe)
+
+
+def testo_segnali(m, adesso):
+    oggi = datetime.fromtimestamp(adesso).date().isoformat()
+    righe = [f'#{r["id"]} {ora(r["segnale"])} {r["simbolo"]} · {"momentum" if r["regola"]==REGOLA_MOMENTUM else "notizia"}'
+             f' · {r["manuale"]} · prova {r["prova"]}'
+             for r in m.diario.db.execute("SELECT * FROM segnali WHERE giorno=? ORDER BY segnale,id", (oggi,))]
+    return "\n".join(righe) if righe else "Nessun segnale oggi."
+
+
+def esegui_comando(m, testo, adesso=None):
+    """Esegue un comando Telegram e ritorna la risposta. Nessun effetto per testi sconosciuti."""
+    adesso = adesso or time.time()
+    parti = testo.strip().split()
+    if not parti:
+        return None
+    comando = parti[0].split("@")[0].lower()
+    argomenti = parti[1:]
+    db = m.diario.db
+    try:
+        if comando in ("/start", "/aiuto", "/help"):
+            return AIUTO
+        if comando == "/stato":
+            return testo_stato(m, adesso)
+        if comando == "/segnali":
+            return testo_segnali(m, adesso)
+        if comando == "/statistiche":
+            return report(db)
+        if comando == "/trend":
+            if not argomenti:
+                return "Scrivi il simbolo, per esempio /trend NVDA"
+            simbolo = argomenti[0].upper()
+            lettura = trend.testo(m.contesto(simbolo, adesso))
+            return f"{simbolo} · {lettura}" if lettura else f"{simbolo}: prezzi non disponibili nell'ultima scansione."
+        if comando == "/compra":
+            if not argomenti:
+                return "Scrivi il prezzo eseguito, per esempio /compra 12,34"
+            prezzo = numero(argomenti[0])
+            scelto = segnale_scelto(db, int(argomenti[1].lstrip("#")) if len(argomenti) > 1 else None)
+            if not scelto:
+                return "Nessun segnale da valutare. Controlla /segnali."
+            if not m.diario.compra(scelto, prezzo, adesso):
+                return "Registrazione non riuscita: segnale scaduto (3 minuti) o un'altra posizione già aperta."
+            return (f'Acquisto registrato · {scelto["simbolo"]} {prezzo:.4f} {scelto["valuta"]}. '
+                    f'Avviso a +5% ({prezzo*1.05:.4f}), −1% ({prezzo*0.99:.4f}) o a fine seduta.')
+        if comando == "/vendi":
+            if not argomenti:
+                return "Scrivi il prezzo eseguito, per esempio /vendi 12,80"
+            prezzo = numero(argomenti[0])
+            r = m.posizione()
+            if not r:
+                return "Nessuna posizione aperta."
+            m.diario.chiudi(r, prezzo)
+            return f'Vendita registrata · {r["simbolo"]} {prezzo:.4f} {r["valuta"]} ({prezzo/r["acquisto"]-1:+.2%} lordo).'
+        if comando == "/ignora":
+            scelto = segnale_scelto(db, int(argomenti[0].lstrip("#")) if argomenti else None)
+            if not scelto:
+                return "Nessun segnale da valutare."
+            m.diario.ignora(scelto)
+            return f'Segnale #{scelto["id"]} {scelto["simbolo"]} ignorato.'
+        if comando == "/momentum":
+            if not argomenti or argomenti[0].lower() not in ("on", "off"):
+                return "Usa /momentum on oppure /momentum off"
+            m.diario.imposta_momentum(argomenti[0].lower() == "on")
+            return "Momentum: " + ("avvisi attivi." if m.diario.momentum_avvisi() else "solo registro.")
+        if comando == "/limite":
+            n = int(argomenti[0]) if argomenti else -1
+            if n < 0:
+                return "Usa /limite N con N ≥ 0 (0 = tutti)."
+            with db:
+                db.execute("UPDATE preferenze_avvisi SET massimo=? WHERE id=1", (n,))
+            return "Avvisi al giorno: " + (str(n) if n else "tutti") + "."
+    except ValueError:
+        return "Numero non valido. Esempio: /compra 12,34"
+    return None if not comando.startswith("/") else "Comando sconosciuto. " + AIUTO
+
+
+class Comandi:
+    """Legge i messaggi del bot con getUpdates e passa al ciclo principale quelli della chat associata."""
+
+    def __init__(self, token, chat):
+        self.token, self.chat = token, chat
+        self.arrivati = queue.Queue()
+        self.ferma = threading.Event()
+        self.offset = 0
+
+    def avvia(self):
+        threading.Thread(target=self._ascolta, daemon=True).start()
+
+    def _ascolta(self):
+        pausa = 2
+        while not self.ferma.is_set():
+            try:
+                # Attesa lunga di 8 secondi: la richiesta HTTP di api() scade a 10.
+                aggiornamenti = api(self.token, "getUpdates", offset=self.offset, timeout=8,
+                                    allowed_updates=["message"])
+                pausa = 2
+            except ErroreTelegram as e:
+                LOG.warning("comandi Telegram · %s", e)
+                if self.ferma.wait(e.attesa or pausa):
+                    return
+                pausa = min(60, pausa*2)
+                continue
+            for u in aggiornamenti:
+                self.offset = u["update_id"]+1
+                msg = u.get("message") or {}
+                if (msg.get("chat") or {}).get("id") == self.chat and msg.get("text"):
+                    self.arrivati.put(msg["text"])
+
+    def rispondi(self, testo):
+        def invia():
+            for parte in dividi(testo):
+                try:
+                    api(self.token, "sendMessage", chat_id=self.chat, text=parte,
+                        link_preview_options={"is_disabled": True})
+                except ErroreTelegram as e:
+                    LOG.warning("risposta Telegram non inviata · %s", e)
+                    return
+        threading.Thread(target=invia, daemon=True).start()
+
+
+def configura_log():
+    formato = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    radice = logging.getLogger()
+    radice.setLevel(logging.INFO)
+    schermo = logging.StreamHandler()
+    schermo.setFormatter(formato)
+    radice.addHandler(schermo)
+    file = RotatingFileHandler(os.environ.get("TRADEBOT_LOG") or BASE/"servizio.log",
+                               maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    file.setFormatter(formato)
+    radice.addHandler(file)
+
+
+def collega(db_path):
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    if not token:
+        sys.exit("Imposta TELEGRAM_TOKEN con il token di @BotFather.")
+    m = Motore(db_path, diretta=False)
+    eventi, annulla = queue.Queue(), threading.Event()
+    threading.Thread(target=associa, args=(token, eventi, annulla), daemon=True).start()
+    while True:
+        tipo, dati = eventi.get()
+        if tipo == "link":
+            nome, codice = dati
+            print(f"Apri https://t.me/{nome}?start={codice} e premi Avvia,\n"
+                  f"oppure invia al bot il messaggio: /start {codice}\n(entro 5 minuti)")
+        elif tipo == "collegato":
+            with m.diario.db:
+                m.diario.db.execute("INSERT OR REPLACE INTO telegram_chat VALUES(1,?,?,?)", dati)
+            print(f"Chat collegata a @{dati[0]}. Avvia il servizio.")
+            return
+        else:
+            sys.exit(dati)
+
+
+def controlla(db_path):
+    esito = 0
+    print(f"Database: {db_path}")
+    from mercati import quotazioni
+    try:
+        p = quotazioni("^GSPC")
+        print(f"Yahoo Finance: ok · ultima barra {orario(p.barre[-1][0]+60)}")
+    except Exception as e:
+        esito = 1
+        print(f"Yahoo Finance: ERRORE · {e}")
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    if token:
+        try:
+            print(f"Telegram: ok · @{api(token, 'getMe')['username']}")
+        except ErroreTelegram as e:
+            esito = 1
+            print(f"Telegram: ERRORE · {e}")
+    else:
+        print("Telegram: TELEGRAM_TOKEN non impostata")
+    m = Motore(db_path, diretta=False)
+    chat = m.diario.db.execute("SELECT nome,chat FROM telegram_chat").fetchone()
+    print("Chat associata: " + (f"@{chat[0]}" if chat else "nessuna (usa --collega)"))
+    print("Groq: " + ("chiave impostata" if os.environ.get("GROQ_API_KEY") else "non impostato (facoltativo)"))
+    print("Alpaca: " + ("chiavi impostate" if os.environ.get("APCA_API_KEY_ID") else "non impostato (facoltativo)"))
+    try:
+        import websockets, google.protobuf  # noqa: F401
+        print("Flusso prezzi: librerie presenti")
+    except ImportError as e:
+        print(f"Flusso prezzi: libreria mancante ({e.name})")
+    return esito
+
+
+def servi(db_path):
+    fermo = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: fermo.set())
+    signal.signal(signal.SIGINT, lambda *_: fermo.set())
+    comandi = None
+
+    def avvisa(testo):
+        LOG.info("avviso · %s", testo)
+
+    m = Motore(db_path, avvisa=avvisa)
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    chat = m.diario.db.execute("SELECT chat FROM telegram_chat WHERE id=1").fetchone()
+    if token and chat:
+        comandi = Comandi(token, chat[0])
+        comandi.avvia()
+        comandi.rispondi("Servizio avviato. /aiuto per i comandi.")
+    else:
+        LOG.warning("Telegram non configurato: imposta TELEGRAM_TOKEN ed esegui --collega")
+    LOG.info("servizio avviato · database %s", db_path)
+    while not fermo.is_set():
+        m.passo()
+        if comandi:
+            while True:
+                try:
+                    testo = comandi.arrivati.get_nowait()
+                except queue.Empty:
+                    break
+                risposta = esegui_comando(m, testo)
+                LOG.info("comando · %s", testo.split()[0] if testo.split() else "")
+                if risposta:
+                    comandi.rispondi(risposta)
+        fermo.wait(2)
+    if comandi:
+        comandi.ferma.set()
+    m.ferma()
+    LOG.info("servizio fermato")
+
+
+def main(argv=None):
+    a = argparse.ArgumentParser(description="Monitor mercati senza finestra")
+    gruppo = a.add_mutually_exclusive_group()
+    gruppo.add_argument("--collega", action="store_true", help="associa la chat Telegram")
+    gruppo.add_argument("--controlla", action="store_true", help="verifica configurazione e fonti")
+    gruppo.add_argument("--scansione", action="store_true", help="una sola scansione")
+    a.add_argument("--db", help="percorso del database (predefinito: TRADEBOT_DB o mercati.sqlite3)")
+    args = a.parse_args(argv)
+    db_path = Path(args.db) if args.db else percorso_db()
+    if args.collega:
+        return collega(db_path)
+    if args.controlla:
+        return controlla(db_path)
+    if args.scansione:
+        m = Motore(db_path, diretta=False)
+        esito = m.scansione_sincrona()
+        print(m.ultimo_stato)
+        print(f"Segnali notizia: {len(esito['candidati'])} · scartati {len(esito['scartati'])} · "
+              f"momentum avvisati {len(esito['momentum'])}")
+        return 0
+    configura_log()
+    servi(db_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

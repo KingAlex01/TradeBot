@@ -1,0 +1,366 @@
+"""Motore del monitor senza interfaccia grafica, per un server sempre acceso.
+
+Ripete il ciclo di monitor.pyw: scansione di prezzi e notizie circa ogni minuto, regola delle
+notizie, regola momentum, prove simulate, verifiche degli scenari, coda Telegram, analisi Groq,
+flusso dei prezzi in diretta e lettura IEX facoltativa. Le decisioni restano manuali: il motore
+non invia ordini a nessun broker.
+"""
+import logging
+import os
+import queue
+import sqlite3
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import trend
+from analisi_groq import Groq
+from avvisi_telegram import Riscontro, consegna, prepara as prepara_telegram
+from diario import Diario, REGOLA
+from mercati import (esamina, giornaliero, notizie_strumento, quotazioni_iex, raccogli, strumenti, universo,
+                     collega_originali)
+from momentum import REGOLA_MOMENTUM, esamina_momentum
+from snapshot import aggiorna_barre
+from statistiche import aggiorna_controlli
+from verifica_scenari import verifica_scenari
+
+try:
+    from diretta import Diretta
+except ImportError:
+    Diretta = None
+
+BASE = Path(__file__).resolve().parent
+LOG = logging.getLogger("motore")
+INTERVALLO_SCANSIONE = 60
+INTERVALLO_UNIVERSO = 900
+
+
+def percorso_db():
+    return Path(os.environ.get("TRADEBOT_DB") or BASE/"mercati.sqlite3")
+
+
+class Motore:
+    def __init__(self, db_path=None, elenco=None, avvisa=None, diretta=True):
+        self.db_path = Path(db_path or percorso_db())
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.base = strumenti(elenco or BASE/"strumenti.csv")
+        self.lista = self.base
+        self.diario = Diario(self.db_path)
+        db = self.diario.db
+        prepara_telegram(db)
+        db.execute("CREATE TABLE IF NOT EXISTS parametri(id INTEGER PRIMARY KEY, capitale REAL, costi REAL)")
+        db.execute("CREATE TABLE IF NOT EXISTS copertura(giorno TEXT PRIMARY KEY, prima REAL, ultima REAL, cicli INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS giorni_regola (giorno TEXT, regola TEXT, PRIMARY KEY(giorno, regola))")
+        self.groq = Groq(None, db)
+        self.avvisa = avvisa or (lambda testo: LOG.info("avviso · %s", testo))
+        self.prezzi, self.news_rss, self.news_live = {}, [], {}
+        self.coda, self.coda_iex = queue.Queue(), queue.Queue()
+        self.occupa = False
+        self.scadenza = 0
+        self.ultimo_elenco = 0
+        self.ultima_scansione = None
+        self.ultimo_stato = "In attesa della prima scansione"
+        self.errori_fonti = {}
+        self.key = os.getenv("APCA_API_KEY_ID", "")
+        self.secret = os.getenv("APCA_API_SECRET_KEY", "")
+        self.iex_attivo, self.prossimo_iex, self.denaro, self.ultime_iex = False, 0, None, {}
+        self.iex_stato = "IEX facoltativo"
+        self.invio = None
+        self.live, self.ultimi_tick = None, {}
+        self.stati_live = {"Prezzi": "non avviato", "Notizie": "RSS circa 1 min"}
+        if diretta and Diretta:
+            self.live = Diretta([s.simbolo for s in self.lista], self.key, self.secret)
+            self.stati_live["Prezzi"] = "connessione…"
+        elif diretta:
+            self.stati_live["Prezzi"] = "WebSocket indisponibile: mancano websockets o protobuf"
+
+    # ------------------------------------------------------------ parametri e stato
+
+    @property
+    def capitale_costi(self):
+        conf = self.diario.db.execute("SELECT capitale,costi FROM parametri WHERE id=1").fetchone()
+        return tuple(conf) if conf else (1000, None)
+
+    def posizione(self):
+        return self.diario.db.execute("""SELECT * FROM segnali WHERE manuale IN ('aperta','avviso uscita')
+            ORDER BY segnale DESC LIMIT 1""").fetchone()
+
+    def ferma(self):
+        if self.live:
+            self.live.ferma.set()
+
+    # ------------------------------------------------------------ ciclo
+
+    def passo(self, adesso=None):
+        """Un giro del ciclo, da chiamare ogni 1-2 secondi. Gli errori finiscono nel log."""
+        adesso = adesso or time.time()
+        try:
+            self.leggi_diretta(adesso)
+            try:
+                evento = self.coda.get_nowait()
+            except queue.Empty:
+                evento = None
+            if evento is not None:
+                self.occupa = False
+                if isinstance(evento, str):
+                    self.prezzi = {}
+                    self.ultimo_stato = "Raccolta interrotta · " + evento
+                    LOG.warning(self.ultimo_stato)
+                else:
+                    self.lista, dati = evento
+                    self.elabora(dati, adesso)
+                verifica_scenari(self.diario.db, self.prezzi, adesso)
+            self.aggiorna_iex(adesso)
+            for messaggio in self.diario.aggiorna(self.prezzi, adesso, self.denaro):
+                self.avvisa(messaggio)
+            self.spedisci_telegram()
+            self.groq.aggiorna(self.quotazione_ai)
+            if adesso >= self.scadenza:
+                self.avvia_scansione(adesso)
+        except Exception:
+            LOG.exception("errore nel ciclo del motore")
+
+    def avvia_scansione(self, adesso):
+        if self.occupa:
+            return
+        pos = [r[0] for r in self.diario.db.execute("""SELECT simbolo FROM segnali WHERE
+            manuale IN ('da valutare','aperta','avviso uscita') OR prova IN ('attesa','in corso')
+            UNION SELECT s.simbolo FROM verifiche_scenari v JOIN segnali s ON s.id=v.segnale_id
+            WHERE v.esito IS NULL
+            UNION SELECT simbolo FROM barre_giorno WHERE chiuso=0 AND fine>?""", (adesso-900,))]
+        rinnova = adesso-self.ultimo_elenco >= INTERVALLO_UNIVERSO
+        threading.Thread(target=self.leggi, args=(pos, rinnova), daemon=True).start()
+        self.occupa = True
+        self.scadenza = adesso+INTERVALLO_SCANSIONE
+        if rinnova:
+            self.ultimo_elenco = adesso
+
+    def leggi(self, posizioni, aggiorna_elenco):
+        try:
+            elenco, errori, letture = self.lista, {}, {}
+            if aggiorna_elenco:
+                elenco, errori, letture = universo(self.base, posizioni)
+            prezzi, news, problemi, ok = raccogli(elenco)
+            self.coda.put((elenco, (prezzi, news, problemi | errori, ok | letture)))
+        except Exception as e:
+            self.coda.put(str(e))
+
+    def scansione_sincrona(self):
+        """Una scansione completa senza thread, per le prove da riga di comando."""
+        adesso = time.time()
+        self.leggi([], True)
+        evento = self.coda.get()
+        if isinstance(evento, str):
+            raise RuntimeError(evento)
+        self.lista, dati = evento
+        return self.elabora(dati, adesso)
+
+    def elabora(self, dati, adesso):
+        self.prezzi, self.news_rss, errori, letture = dati
+        self.errori_fonti = errori
+        if self.live:
+            self.live.simboli = frozenset(s.simbolo for s in self.lista)
+        notizie = self.aggiorna_notizie(adesso)
+        candidati, scartati = esamina(self.lista, self.prezzi, notizie, adesso)
+        freschi = any(s.tipo == "azione" and s.simbolo in self.prezzi and self.prezzi[s.simbolo].fresco(adesso)
+                      for s in self.lista)
+        giorno = datetime.fromtimestamp(adesso).date().isoformat()
+        if freschi:
+            with self.diario.db:
+                self.diario.db.execute("INSERT OR IGNORE INTO giorni_regola VALUES (?,?)", (giorno, REGOLA_MOMENTUM))
+                if notizie:
+                    self.diario.db.execute("INSERT OR IGNORE INTO giorni_regola VALUES (?,?)", (giorno, REGOLA))
+                    self.diario.db.execute("""INSERT INTO copertura VALUES(?,?,?,1)
+                        ON CONFLICT(giorno) DO UPDATE SET ultima=excluded.ultima,cicli=cicli+1""",
+                        (giorno, adesso, adesso))
+        self.valuta_ingresso(candidati, adesso, scartati)
+        nuovi_momentum = self.valuta_momentum(notizie, adesso)
+        self.misure(adesso)
+        self.ultima_scansione = adesso
+        self.ultimo_stato = (f"{len(self.prezzi)}/{len(self.lista)} strumenti · {len(notizie)} titoli · "
+                             f"{len(candidati)} candidati · {len(errori)} fonti in errore")
+        LOG.info("scansione · %s", self.ultimo_stato)
+        return dict(candidati=candidati, scartati=scartati, momentum=nuovi_momentum, notizie=len(notizie))
+
+    def aggiorna_notizie(self, adesso):
+        self.news_live = {u: n for u, n in self.news_live.items() if n.quando >= adesso-86400}
+        notizie = collega_originali([*self.news_rss, *self.news_live.values()])
+        self.groq.notizie_posizione(self.lista, notizie, self.prezzi, adesso)
+        return notizie
+
+    # ------------------------------------------------------------ regole
+
+    def contesto(self, simbolo, adesso):
+        try:
+            return trend.contesto(simbolo, self.prezzi, adesso, giornaliero(simbolo))
+        except Exception:
+            LOG.exception("lettura del trend di %s", simbolo)
+            return None
+
+    def valuta_ingresso(self, candidati, adesso, scartati=()):
+        if scartati:
+            try:
+                for x in scartati:
+                    x["contesto"] = self.contesto(x["simbolo"], adesso)
+                self.diario.registra_scartati(scartati, self.prezzi, adesso)
+            except Exception:
+                LOG.exception("registrazione dei candidati scartati")
+        capitale, costi = self.capitale_costi
+        notificati = []
+        for candidato in candidati:
+            simbolo = candidato[2]
+            if self.diario.registra(candidato, self.prezzi, adesso, capitale, costi, self.contesto(simbolo, adesso)):
+                notificati.append(simbolo)
+                if self.groq.chiave:
+                    r = self.diario.db.execute("SELECT * FROM segnali WHERE simbolo=? AND segnale=? AND titolo=?",
+                                               (simbolo, adesso, candidato[3].titolo)).fetchone()
+                    self.groq.aggiungi(r, "ingresso", candidato[3], self.prezzi[simbolo], adesso)
+        if notificati:
+            self.avvisa("Nuovi segnali · " + ", ".join(notificati))
+        return notificati
+
+    def valuta_momentum(self, notizie, adesso):
+        try:
+            azioni = [s for s in self.lista if s.tipo == "azione"]
+            con_notizia = frozenset(s.simbolo for s in azioni if notizie_strumento(s, notizie, adesso, 5400))
+            volumi = {s.simbolo: trend.volume_medio(giornaliero(s.simbolo), self.prezzi[s.simbolo].inizio)
+                      for s in azioni if s.simbolo in self.prezzi}
+            capitale, costi = self.capitale_costi
+            notificati = []
+            for rottura in esamina_momentum(azioni, self.prezzi, adesso, con_notizia, volumi):
+                if self.diario.registra_momentum(rottura, self.prezzi, adesso, capitale, costi,
+                                                 self.contesto(rottura.simbolo, adesso)):
+                    notificati.append(f"{rottura.simbolo} ({rottura.schema})")
+            if notificati:
+                self.avvisa("Momentum senza notizia · " + ", ".join(notificati))
+            return notificati
+        except Exception:
+            LOG.exception("valutazione dei segnali momentum")
+            return []
+
+    def misure(self, adesso):
+        try:
+            aggiorna_barre(self.diario.db, self.prezzi, adesso)
+            aggiorna_controlli(self.diario.db, adesso)
+        except Exception:
+            LOG.exception("aggiornamento di barre e controlli")
+
+    # ------------------------------------------------------------ prezzi in diretta e IEX
+
+    def leggi_diretta(self, adesso):
+        nuovi_articoli = False
+        for _ in range(600):
+            if not self.live:
+                break
+            try:
+                tipo, dato = self.live.eventi.get_nowait()
+            except queue.Empty:
+                break
+            if tipo == "tick":
+                precedente = self.ultimi_tick.get(dato.simbolo)
+                if precedente and dato.tempo < precedente.tempo:
+                    continue
+                self.ultimi_tick[dato.simbolo] = dato
+                self.stati_live["Prezzi"] = "stream Yahoo connesso"
+                esito = self.diario.uscita_da_scambio(self.posizione(), dato, self.prezzi.get(dato.simbolo), adesso)
+                if esito:
+                    self.avvisa(esito)
+            elif tipo == "articolo":
+                self.news_live[dato.url] = dato
+                nuovi_articoli = True
+            else:
+                self.stati_live[tipo] = dato
+        if nuovi_articoli and self.prezzi:
+            notizie = self.aggiorna_notizie(adesso)
+            candidati, scartati = esamina(self.lista, self.prezzi, notizie, adesso)
+            self.valuta_ingresso(candidati, adesso, scartati)
+
+    def aggiorna_iex(self, adesso):
+        try:
+            risultato = self.coda_iex.get_nowait()
+        except queue.Empty:
+            risultato = None
+        if risultato is not None:
+            self.iex_attivo = False
+            if isinstance(risultato, str):
+                self.iex_stato, self.denaro, self.ultime_iex = risultato, None, {}
+                self.prossimo_iex = adesso+60
+            else:
+                self.ultime_iex = risultato
+                self.iex_stato = "IEX · lettura completata"
+        richiesti = self.diario.posizioni_lettera(adesso, self.ultime_iex)
+        r = self.diario.recente()
+        self.denaro = None
+        if r and r["manuale"] == "aperta" and r["valuta"] == "USD" and "." not in r["simbolo"] and adesso < r["fine"]:
+            richiesti.add(r["simbolo"])
+            q = self.ultime_iex.get(r["simbolo"])
+            if q and 0 <= adesso-q[0] <= 15:
+                self.denaro = (r["simbolo"], q[0], q[1])
+        if self.iex_attivo or adesso < self.prossimo_iex or not self.key or not self.secret or not richiesti:
+            return
+        self.iex_attivo = True
+        self.prossimo_iex = adesso+5
+
+        def ricevi(simboli, key, secret):
+            try:
+                self.coda_iex.put(quotazioni_iex(simboli, key, secret))
+            except Exception as e:
+                self.coda_iex.put("IEX indisponibile · "+str(e)[:100])
+        threading.Thread(target=ricevi, args=(sorted(richiesti), self.key, self.secret), daemon=True).start()
+
+    def quotazione_ai(self, r, quando):
+        p = self.prezzi.get(r["simbolo"])
+        if (not p or p.valuta != r["valuta"] or p.fine != r["fine"] or p.ritardo not in (0, None)
+                or not p.inizio <= quando < p.fine):
+            return None, None
+        tick = self.ultimi_tick.get(r["simbolo"])
+        if (tick and tick.recente(quando) and tick.tempo >= p.inizio
+                and tick.valuta in ("", p.valuta) and self.stati_live.get("Prezzi") == "stream Yahoo connesso"):
+            return tick.prezzo, tick.tempo
+        if p.fresco(quando):
+            t, prezzo, _ = p.barre[-1]
+            return prezzo, t+60
+        return None, None
+
+    def prezzo_consegna(self, r, quando, consulta):
+        simbolo = r["simbolo"]
+        if self.key and self.secret and r["valuta"] == "USD" and "." not in simbolo and quando < r["fine"]:
+            q = self.ultime_iex.get(simbolo)
+            if consulta and (not q or not 0 <= quando-q[0] <= 5):
+                try:
+                    q = quotazioni_iex([simbolo], self.key, self.secret).get(simbolo)
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+            riferimento = time.time() if consulta else quando
+            if q and 0 <= riferimento-q[0] <= 15 and riferimento < r["fine"]:
+                return Riscontro("Alpaca IEX", q[0], q[1], q[2])
+        quando = time.time() if consulta else quando
+        prezzo, ts = self.quotazione_ai(r, quando)
+        if prezzo:
+            tick = self.ultimi_tick.get(simbolo)
+            fonte = "Yahoo · scambio" if tick and tick.tempo == ts else "Yahoo · chiusura minuto"
+            return Riscontro(fonte, ts, ultimo=prezzo)
+
+    # ------------------------------------------------------------ Telegram
+
+    def spedisci_telegram(self):
+        """Avvia un invio in un thread separato quando la coda ha messaggi pronti."""
+        if self.invio and self.invio.is_alive():
+            return
+        ora = time.time()
+        if self.diario.db.execute("""SELECT 1 FROM telegram_coda WHERE (stato='attesa'
+                AND (prossimo<=? OR scade<=?)) OR (stato='in invio' AND prossimo<=?) LIMIT 1""",
+                (ora, ora, ora)).fetchone():
+            self.invio = threading.Thread(target=self._consegna, daemon=True)
+            self.invio.start()
+
+    def _consegna(self):
+        db = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            db.row_factory = sqlite3.Row
+            consegna(db, self.prezzo_consegna, lambda simbolo: self.prezzi.get(simbolo))
+        except Exception:
+            LOG.exception("invio Telegram")
+        finally:
+            db.close()

@@ -11,7 +11,7 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import DecodeError
 from websockets.sync.client import connect
 
-from mercati import Notizia, positivo, provenienza
+from mercati import Notizia, positivo, provenienza, ticker_citati
 
 
 def formato_yahoo():
@@ -140,5 +140,7 @@ class Diretta:
                         except (KeyError,ValueError,TypeError):
                             continue
                         nome = e.get("source") or "Alpaca"
-                        self.pubblica("articolo",provenienza(Notizia(e["headline"],e["url"],ts,nome,nome),
+                        simboli = tuple(x.upper() for x in e.get("symbols") or [] if isinstance(x, str))
+                        self.pubblica("articolo",provenienza(Notizia(e["headline"],e["url"],ts,nome,nome,
+                                                                     ticker=simboli+ticker_citati(e["headline"])),
                                                             e.get("content") or e.get("summary") or ""))

@@ -1,0 +1,21 @@
+[Unit]
+Description=TradeBot · monitor mercati e notizie
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=@UTENTE@
+WorkingDirectory=@CARTELLA@
+EnvironmentFile=@DATI@/tradebot.env
+Environment=TRADEBOT_DB=@DATI@/mercati.sqlite3
+Environment=TRADEBOT_LOG=@DATI@/servizio.log
+Environment=TZ=Europe/Rome
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@CARTELLA@/.venv/bin/python servizio.py
+Restart=always
+RestartSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

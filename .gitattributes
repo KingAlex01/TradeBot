@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Gli script per il server Linux devono avere fine riga LF anche se modificati su Windows.
+*.sh text eol=lf
+*.service text eol=lf

@@ -2,6 +2,77 @@
 
 Fai doppio clic su **Avvia bot.cmd**. Il monitor richiede Internet e Python 3.11 o successivo con Tkinter. Alla prima scansione carica notizie e prezzi senza registrazione. Mostra ora locale, ultima barra e problemi di connessione. Per ricevere avvisi tieni aperta la finestra e il PC acceso. Trading 212 resta il luogo dove verifichi disponibilità dello strumento, quotazione, liquidità e decidi se operare.
 
+## Sempre acceso su Oracle Cloud (senza PC)
+
+`servizio.py` esegue lo stesso ciclo del monitor senza finestra: scansioni ogni minuto, regola delle notizie, regola momentum, prove simulate, verifiche, prezzi in diretta, Groq e avvisi Telegram. Al posto dei pulsanti si usano i comandi nella chat del bot:
+
+| Comando | Effetto |
+|---|---|
+| `/stato` | ultima scansione, flussi, posizione aperta e impostazioni |
+| `/segnali` | segnali di oggi con il loro numero |
+| `/compra 12,34 [numero]` | registra l'acquisto fatto sul broker, entro 3 minuti dal segnale |
+| `/vendi 12,80` | registra la vendita della posizione aperta |
+| `/ignora [numero]` | ignora un segnale da valutare |
+| `/trend NVDA` | lettura del trend di uno strumento |
+| `/statistiche` | riepilogo delle prove |
+| `/momentum on` / `off` | avvisi momentum attivi o solo registro |
+| `/limite 5` | massimo di avvisi al giorno (0 = tutti) |
+
+Il servizio accetta comandi solo dalla chat associata e non invia ordini al broker. Le chiavi arrivano da variabili d'ambiente (`TELEGRAM_TOKEN`, facoltative `GROQ_API_KEY`, `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`) e non vengono salvate nel database. Il database del server è separato da quello del PC.
+
+### 1. Creare la macchina virtuale
+
+1. Registrati su [cloud.oracle.com](https://cloud.oracle.com). Oracle chiede una carta per la verifica, ma le risorse Always Free non vengono addebitate. Scegli bene la **home region**: non si cambia dopo la registrazione e la disponibilità delle macchine Ampere varia da regione a regione.
+2. Vai su **Compute → Instances → Create instance**.
+   - **Image**: Canonical Ubuntu 24.04.
+   - **Shape**: Ampere `VM.Standard.A1.Flex` con 1 OCPU e 6 GB bastano. Se compare «Out of capacity», riprova più tardi oppure usa `VM.Standard.E2.1.Micro`, anch'essa Always Free.
+   - **Networking**: lascia la rete predefinita con indirizzo IP pubblico. Non serve aprire porte oltre a SSH: il bot si collega solo verso l'esterno.
+   - **SSH keys**: scegli «Generate a key pair» e scarica la chiave privata.
+3. Annota l'**IP pubblico** dell'istanza.
+
+Secondo le regole di Oracle, un'istanza Always Free molto poco usata può essere recuperata dopo un periodo di inattività. Il bot consuma poca CPU. Per evitarlo puoi passare l'account a Pay As You Go: le risorse Always Free restano gratuite. Verifica le condizioni attuali nella documentazione Oracle.
+
+### 2. Installare il bot
+
+Da PowerShell sul PC (sostituisci percorso della chiave e IP):
+
+```powershell
+ssh -i C:\percorso\chiave.key ubuntu@IP_PUBBLICO
+```
+
+Poi, sulla macchina virtuale:
+
+```bash
+git clone https://github.com/KingAlex01/TradeBot.git
+bash TradeBot/investimento/deploy/installa.sh
+```
+
+Lo script installa Python e le librerie e imposta il fuso orario su Europe/Rome. Crea la cartella dati `~/tradebot-dati` (database, log, backup, chiavi) e registra il servizio `tradebot` con riavvio automatico. Aggiunge anche un backup giornaliero del database alle 23:30, conservato per 14 giorni. Il codice deve essere già su GitHub. Il repository è pubblico, quindi non va mai pubblicato `tradebot.env`, che `.gitignore` esclude.
+
+### 3. Chiavi, verifica e collegamento a Telegram
+
+```bash
+nano ~/tradebot-dati/tradebot.env          # incolla TELEGRAM_TOKEN=..., Ctrl+O per salvare, Ctrl+X per uscire
+cd ~/TradeBot/investimento
+set -a; . ~/tradebot-dati/tradebot.env; set +a
+export TRADEBOT_DB=~/tradebot-dati/mercati.sqlite3
+.venv/bin/python servizio.py --controlla   # Yahoo, Telegram, librerie
+.venv/bin/python servizio.py --collega     # apri il link mostrato e premi Avvia
+sudo systemctl start tradebot
+```
+
+Puoi usare lo stesso bot Telegram del PC. **Non tenere acceso anche il monitor sul PC con Telegram collegato**, altrimenti ricevi gli avvisi due volte. In alternativa crea un secondo bot con @BotFather per il server.
+
+### 4. Uso quotidiano
+
+- `journalctl -u tradebot -f` mostra il log in diretta. Lo stesso log è in `~/tradebot-dati/servizio.log`.
+- `sudo systemctl restart tradebot` riavvia, `sudo systemctl stop tradebot` ferma.
+- `bash ~/TradeBot/investimento/deploy/aggiorna.sh` scarica l'ultima versione da GitHub, aggiorna le librerie e riavvia.
+- Per scaricare il database sul PC, da PowerShell: `scp -i C:\percorso\chiave.key ubuntu@IP_PUBBLICO:tradebot-dati/mercati.sqlite3 .`
+- `python servizio.py --scansione` esegue una sola scansione e stampa il riepilogo. Funziona anche sul PC, per provare.
+
+Yahoo Finance è una fonte pubblica non ufficiale e può limitare le richieste dagli indirizzi dei data center. Se `--controlla` o il log mostrano errori ripetuti di Yahoo, la fonte dei prezzi va sostituita.
+
 ## Attivare l’analisi Groq gratuita
 
 Accedi alla [console delle chiavi GroqCloud](https://console.groq.com/keys) con un account Free, scegli **Create API Key** e copia la chiave. Nel monitor premi **Groq**, incollala nel campo mascherato e premi **Verifica e salva**. Il monitor prova il modello con dati simulati e, se risponde, salva la chiave protetta per il tuo utente Windows. Puoi rimuoverla dallo stesso pannello.
@@ -30,9 +101,35 @@ Lo stato sotto il titolo mostra la risposta dell’API. Gli ingressi scaduti o g
 
 **Mercati** segue le azioni e gli indicatori internazionali in `strumenti.csv`. Puoi aggiungere un simbolo riconosciuto da Yahoo Finance, un nome, il tipo e i nomi societari da cercare nei titoli, separati da una barra verticale. Riavvia per rileggere il file. Ogni 15 minuti il monitor aggiunge fino a cinque azioni per ognuna delle classifiche Yahoo Finance small cap in rialzo, maggiori rialzi, maggiori ribassi e più scambiati. Deduplica i simboli. Indici, rendimenti, cambi, future e cripto servono a leggere il contesto.
 
-**Notizie** interroga Federal Reserve, Apple Newsroom, NVIDIA Newsroom, BBC Business, MarketWatch e i feed Yahoo Finance relativi ai gruppi di azioni. Un doppio clic apre l’articolo letto. Il monitor cerca il documento ufficiale nei link dei feed, nel testo disponibile degli articoli e nei titoli corrispondenti delle fonti ufficiali. L’avviso indica editore o dominio, feed e ora del titolo. Quando trova un documento riporta il link e, se disponibile, l’ora di pubblicazione dichiarata dalla fonte. La copertura dipende dai documenti e dai metadati disponibili.
+**Notizie** interroga Federal Reserve, Apple Newsroom, NVIDIA Newsroom, BBC Business, MarketWatch, PR Newswire e i feed Yahoo Finance relativi ai gruppi di azioni. Un doppio clic apre l’articolo letto. Una notizia è collegata a un'azione se il titolo ne cita un nome (colonna alias di `strumenti.csv`) oppure se titolo o testo del feed ne citano il ticker nella forma «(NASDAQ: XYZ)», «NYSE: XYZ», «(BIT: ENI)» o «$XYZ». Con **Collega Alpaca** valgono anche i simboli che Alpaca associa a ogni notizia. Il ticker conta molto per le azioni scoperte dalle classifiche Yahoo, che hanno solo un alias ricavato dal nome. Il confronto usa il ticker senza suffisso di borsa: `ENI.MI` diventa `ENI`, quindi una sigla uguale su borse diverse può dare un collegamento sbagliato. Il monitor cerca il documento ufficiale nei link dei feed, nel testo disponibile degli articoli e nei titoli corrispondenti delle fonti ufficiali. L’avviso indica editore o dominio, feed e ora del titolo. Quando trova un documento riporta il link e, se disponibile, l’ora di pubblicazione dichiarata dalla fonte. La copertura dipende dai documenti e dai metadati disponibili.
 
 Una scansione riparte circa ogni minuto, dopo la conclusione della precedente. La fonte pubblica Yahoo Finance può limitare le richieste, modificare gli endpoint o diffondere prezzi ritardati. Il pannello **Fonti** mostra le letture riuscite e gli errori. Le barre riportano l'ultimo scambio del minuto, nella valuta o unità di quotazione indicata (ad esempio GBp per pence). Prima di inserire un prezzo dal conto controlla che l'unità coincida.
+
+### Lettura del trend
+
+Per ogni azione il monitor calcola una lettura del trend (`trend.py`) usando i dati che scarica già. Nella scheda **Mercati** compaiono tre colonne:
+
+- **Intraday**: ↑, ↓ o →. Confronta l'ultima chiusura con il VWAP della seduta, la media esponenziale a 9 minuti con quella a 21 e la pendenza della media a 21. La freccia ↑ o ↓ richiede che siano tutti concordi. Il VWAP è approssimato con la chiusura di ogni minuto. Servono almeno 21 minuti di seduta.
+- **Giornaliero**: il trend di fondo calcolato sulle chiusure giornaliere degli ultimi 12 mesi, esclusa la seduta in corso. È al rialzo se il prezzo sta sopra la media a 50 giorni e questa sopra la media a 200, al ribasso nel caso opposto. Con meno storico usa le medie a 20 e 50 giorni. Lo storico viene letto una volta al giorno. Dopo un errore il monitor riprova dopo 30 minuti e lo segnala nella scheda **Fonti**.
+- **Forza relativa**: variazione della seduta del titolo meno quella del suo indice di riferimento, in punti percentuali. L'indice è FTSE MIB per Milano, Euro Stoxx 50 per le altre borse europee e Londra, Nikkei, Hang Seng, Bovespa, ASX o Sensex per le altre borse, S&P 500 per gli USA.
+
+Il **clima di mercato** è favorevole quando l'indice di riferimento è aperto, ha un trend intraday al rialzo ed è in rialzo sulla seduta. È sfavorevole nel caso opposto. Un rialzo del VIX di almeno il 5% nella seduta lo abbassa di un gradino. Il **volume relativo** confronta il volume della seduta con la media di 20 giorni, in proporzione al tempo trascorso. Gli scambi si concentrano di solito all'apertura, quindi nei primi minuti il valore risulta alto.
+
+I quattro elementi (intraday, giornaliero, clima, forza relativa oltre ±0,5 punti) valgono +1, −1 o 0. La somma va da −4 a +4. Con almeno +3 la lettura è **concorde al rialzo**, con −3 o meno **concorde al ribasso**, altrimenti **mista**. La lettura compare nel pannello del segnale, nel dettaglio del **Registro** e nell'avviso Telegram. Viene salvata nella colonna `contesto` di `segnali` e di `snapshot_candidati`. La scheda **Statistiche** raggruppa le prove per lettura. La regola d'ingresso non la usa: prima bisogna misurare quali letture accompagnano davvero le prove migliori. Le soglie sono ipotesi da verificare.
+
+### Regola «Momentum senza notizia»
+
+Una seconda regola (`momentum.py`) cerca rotture di prezzo con volume sulle azioni che negli ultimi 90 minuti non compaiono in alcun titolo riconosciuto. Le azioni nominate in un titolo restano alla regola delle notizie. Usa le chiusure di minuto della seduta regolare, solo al rialzo, con gli stessi controlli di freschezza e senza ingressi negli ultimi 15 minuti. Gli schemi sono tre, in ordine di priorità:
+
+- **Gap confermato**: la prima chiusura è almeno il 3% sopra la chiusura precedente. Tra il 6° e il 60° minuto una chiusura supera il massimo dei primi 5 minuti, con il volume della seduta almeno doppio della media di 20 giorni a quest'ora. Serve lo storico giornaliero.
+- **Range d'apertura**: entro le prime due ore una chiusura supera il massimo dei primi 15 minuti. Il volume medio delle ultime due barre deve essere almeno 1,5 volte quello delle 10 precedenti.
+- **Nuovo massimo**: dopo 30 minuti una chiusura supera tutte le precedenti della seduta, con volume doppio delle 10 barre precedenti e un rialzo di almeno lo 0,5% in 12 minuti.
+
+La rottura è valida se è avvenuta in una delle ultime due barre e il prezzo è rimasto sopra il livello. Ogni schema richiede consecutive solo le barre che usa. Il monitor registra al massimo un segnale momentum per azione al giorno, con la lettura del trend, una prova simulata con le stesse uscite (+5%, −1%, fine seduta) e lo snapshot delle barre.
+
+Il pulsante **Momentum** sceglie se questi segnali arrivano come avvisi (anche su Telegram) o restano **solo registro**. Il valore predefinito è **solo registro**, perché il primo backtest non ha mostrato un vantaggio (vedi sotto). Con gli avvisi attivi vale anche il massimo giornaliero di **Avvisi**. La scheda **Statistiche** mostra una sezione separata per questa regola, con lo stesso confronto con ingressi a orari fissi.
+
+**Backtest.** `python backtest.py` scarica le barre di 1 minuto delle ultime 8 sedute e lo storico giornaliero delle azioni di `strumenti.csv`. Poi rigioca minuto per minuto la funzione del monitor e confronta ogni segnale con ingressi ogni 5 minuti nella stessa seduta. Con `--simboli NVDA,AAPL` puoi limitare l'elenco, con `--csv file.csv` salvi i singoli segnali. Yahoo salta a volte un minuto anche sui titoli liquidi, quindi il backtest tollera lacune fino a 3 minuti, per il segnale e il controllo allo stesso modo. Il filtro «senza notizia» non viene rigiocato perché lo storico dei titoli non è disponibile. Al primo lancio (8 sedute fino al 17/12/2026, 25 azioni) i segnali sono stati 74 e le prove concluse 62. Rendimento lordo medio −0,14%, cioè 0,25 punti sotto il controllo (IC 95% da −0,48 a −0,02). Il campione è piccolo, ma questa versione della regola non mostra un vantaggio.
 
 ## Regola del monitor internazionale
 
@@ -67,6 +164,16 @@ La colonna **Regola** identifica i segnali prodotti dal filtro iniziale e quelli
 Il **Registro** conserva i dati in `mercati.sqlite3`. La prova virtuale parte dalla prima chiusura osservata di un minuto iniziato dopo l'avviso e usa gli aggiornamenti successivi per soglie e fine seduta. Registra le interruzioni prolungate come esiti incompleti. Il prezzo simulato è indicativo e i movimenti tra due osservazioni possono sfuggire. Il rendimento manuale usa i prezzi di acquisto e vendita dichiarati. Entrambe le percentuali sono lorde nella valuta del titolo.
 
 **Importo e costi** imposta per i prossimi segnali il capitale ipotetico in euro e una stima del costo totale di andata e ritorno. La stima in euro usa il rendimento lordo simulato moltiplicato per il capitale, meno quel costo, a cambio costante e prima delle imposte. Senza una stima dei costi il campo resta vuoto. Il conteggio dei giorni include anche giornate con scansione parziale. Per valutare una seconda entrata considera anche giornate senza segnale, perdite, risultati incompleti e costi effettivi. La strategia non ha un rendimento storico verificato.
+
+### Scheda Statistiche, snapshot e slippage
+
+La scheda **Statistiche** si aggiorna ogni 10 secondi e legge solo dal database. Mostra, per le prove della regola **Eventi annunciati**: numero di prove concluse e incomplete, giorni osservati, rendimento lordo medio e mediano con intervallo al 95%, quota di vincite con intervallo di Wilson, guadagno e perdita medi, profit factor e uscite per tipo. Con i costi impostati in **Importo e costi** aggiunge media e totale netti in euro, massimo drawdown e massime perdite consecutive. Il «ritmo su 21 giorni» è un dato storico del campione, non una previsione. Sotto 100 prove il campione è indicato come insufficiente.
+
+Il monitor salva ogni evento che nomina uno strumento, anche se non diventa un segnale: nella tabella `snapshot_candidati` restano candidati registrati, **solo registro** e **scartati** (con il motivo: rialzo, volume o entrambi sotto soglia). La tabella `barre_giorno` conserva le barre di minuto della seduta di ogni strumento con uno snapshot, aggiornate ogni cinque minuti e salvate per intero a seduta conclusa. Servono a rigiocare le regole offline. I dati non vengono mai cancellati: il database cresce di poche centinaia di KB al giorno.
+
+A seduta conclusa il monitor calcola, per ogni prova conclusa, un controllo: ingressi ogni cinque minuti sullo stesso strumento e nella stessa seduta, esclusa la finestra di un quarto d'ora attorno alla notizia, con le stesse uscite (+5%, −1%, fine seduta). La scheda confronta, coppia per coppia, il segnale con la media di questi ingressi. Se l'intervallo comprende lo zero, il campione non mostra una differenza misurabile.
+
+Lo **slippage reale** usa i prezzi che registri a mano. Confronta l'acquisto con il prezzo al segnale, la lettera alla consegna e l'entrata simulata, la vendita con il denaro all'avviso di uscita, e misura i secondi dal segnale e dalla consegna Telegram all'acquisto. Un valore positivo è un'esecuzione peggiore. Se il costo implicito supera i costi impostati, il netto è ottimistico. Il dettaglio di ogni segnale (doppio clic nel **Registro**) riporta le stesse misure per quell'operazione. Gli errori delle misure finiscono in `monitor.log`, senza fermare le scansioni.
 
 ## Modalità precedente per la demo e il CSV di Milano
 

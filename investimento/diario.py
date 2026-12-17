@@ -2,6 +2,11 @@
 import sqlite3
 from datetime import datetime
 
+import snapshot
+import trend
+from mercati import Notizia
+from momentum import FONTE as FONTE_MOMENTUM, REGOLA_MOMENTUM
+
 REGOLA = "Eventi annunciati"
 
 
@@ -17,7 +22,7 @@ class Diario:
             prova TEXT DEFAULT 'attesa', entrata REAL, uscita REAL, barra_entrata REAL,
             ultima_barra REAL, capitale REAL, costi REAL, regola TEXT DEFAULT 'Iniziale',
             avvisato INTEGER NOT NULL DEFAULT 1, fonte TEXT, editore TEXT, originale TEXT,
-            ora_originale REAL, spese_extra REAL, UNIQUE(giorno,simbolo,titolo COLLATE NOCASE))"""
+            ora_originale REAL, spese_extra REAL, contesto TEXT, UNIQUE(giorno,simbolo,titolo COLLATE NOCASE))"""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             colonne = [c[1] for c in self.db.execute("PRAGMA table_info(segnali)")]
@@ -32,9 +37,14 @@ class Diario:
                 self.db.execute("DROP TABLE segnali_precedenti")
             else:
                 self.db.execute(schema)
+            if "contesto" not in [c[1] for c in self.db.execute("PRAGMA table_info(segnali)")]:
+                self.db.execute("ALTER TABLE segnali ADD COLUMN contesto TEXT")
             self.db.execute("""CREATE TABLE IF NOT EXISTS preferenze_avvisi(
                 id INTEGER PRIMARY KEY CHECK(id=1), massimo INTEGER DEFAULT 0, spese_extra REAL)""")
             self.db.execute("INSERT OR IGNORE INTO preferenze_avvisi(id) VALUES(1)")
+            if "momentum" not in [c[1] for c in self.db.execute("PRAGMA table_info(preferenze_avvisi)")]:
+                self.db.execute("ALTER TABLE preferenze_avvisi ADD COLUMN momentum INTEGER NOT NULL DEFAULT 0")
+            snapshot.prepara(self.db)
 
     def recente(self):
         return self.db.execute("""SELECT * FROM segnali ORDER BY
@@ -66,30 +76,86 @@ class Diario:
                     simboli.add(r["simbolo"])
         return simboli
 
-    def registra(self, candidato, prezzi, ora, capitale=1000, costi=None):
+    def registra(self, candidato, prezzi, ora, capitale=1000, costi=None, contesto=None):
         rapporto, movimento, simbolo, n = candidato
         p = prezzi[simbolo]
+        lettura = trend.codifica(contesto)
         with self.db:
             giorno = datetime.fromtimestamp(ora).date().isoformat()
             r = self.db.execute("""INSERT OR IGNORE INTO segnali
                 (giorno,simbolo,valuta,segnale,fine,prezzo,titolo,link,pubblicata,variazione,volume,
-                 capitale,costi,regola,fonte,editore,originale,ora_originale,spese_extra,avvisato,manuale)
-                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,spese_extra, ammesso,
+                 capitale,costi,regola,fonte,editore,originale,ora_originale,contesto,spese_extra,avvisato,manuale)
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,spese_extra, ammesso,
                        CASE WHEN ammesso THEN 'da valutare' ELSE 'solo registro' END
                 FROM (SELECT spese_extra, massimo=0 OR
                      (SELECT COUNT(*) FROM segnali WHERE giorno=? AND avvisato=1)<massimo AS ammesso
                      FROM preferenze_avvisi WHERE id=1)
                 WHERE NOT EXISTS(SELECT 1 FROM segnali WHERE giorno=? AND simbolo=? AND link=? AND link<>'')
-                RETURNING avvisato""",
+                RETURNING avvisato,id""",
                 (giorno, simbolo, p.valuta, ora, p.fine,p.barre[-1][1], n.titolo, n.url,
                  n.quando, movimento, rapporto,capitale,costi,REGOLA,n.fonte,n.editore,n.originale,
-                 n.ora_originale,giorno,giorno,simbolo,n.url)).fetchone()
+                 n.ora_originale,lettura,giorno,giorno,simbolo,n.url)).fetchone()
+            if r:
+                snapshot.registra_snapshot(self.db, giorno, ora, simbolo, n, p,
+                                           "registrato" if r[0] else "solo registro", "",
+                                           rapporto, movimento, r[1], lettura)
             if not r and n.originale:
                 self.db.execute("""UPDATE segnali SET originale=?,ora_originale=?
                     WHERE giorno=? AND simbolo=? AND (link=? OR titolo=? COLLATE NOCASE)
                     AND (COALESCE(originale,'')='' OR (originale=? AND ora_originale IS NULL AND ? IS NOT NULL))""",
                     (n.originale,n.ora_originale,giorno,simbolo,n.url,n.titolo,n.originale,n.ora_originale))
             return bool(r and r[0])
+
+    def momentum_avvisi(self):
+        return bool(self.db.execute("SELECT momentum FROM preferenze_avvisi WHERE id=1").fetchone()[0])
+
+    def imposta_momentum(self, attivi):
+        with self.db:
+            self.db.execute("UPDATE preferenze_avvisi SET momentum=? WHERE id=1", (int(bool(attivi)),))
+
+    def registra_momentum(self, rottura, prezzi, ora, capitale=1000, costi=None, contesto=None):
+        """Una sola rottura per strumento e giorno. Con gli avvisi momentum disattivati o oltre il
+        limite giornaliero la riga resta «solo registro» ma la prova simulata parte comunque.
+        Ritorna True se il segnale va avvisato."""
+        r, p = rottura, prezzi[rottura.simbolo]
+        lettura = trend.codifica(contesto)
+        with self.db:
+            giorno = datetime.fromtimestamp(ora).date().isoformat()
+            riga = self.db.execute("""INSERT OR IGNORE INTO segnali
+                (giorno,simbolo,valuta,segnale,fine,prezzo,titolo,link,pubblicata,variazione,volume,
+                 capitale,costi,regola,fonte,editore,contesto,spese_extra,avvisato,manuale)
+                SELECT ?,?,?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,spese_extra, ammesso,
+                       CASE WHEN ammesso THEN 'da valutare' ELSE 'solo registro' END
+                FROM (SELECT spese_extra, momentum AND (massimo=0 OR
+                     (SELECT COUNT(*) FROM segnali WHERE giorno=? AND avvisato=1)<massimo) AS ammesso
+                     FROM preferenze_avvisi WHERE id=1)
+                WHERE NOT EXISTS(SELECT 1 FROM segnali WHERE giorno=? AND simbolo=? AND regola=?)
+                RETURNING avvisato,id""",
+                (giorno, r.simbolo, p.valuta, ora, p.fine, p.barre[-1][1], r.descrizione, r.quando,
+                 r.movimento, r.rapporto, capitale, costi, REGOLA_MOMENTUM, FONTE_MOMENTUM, r.schema,
+                 lettura, giorno, giorno, r.simbolo, REGOLA_MOMENTUM)).fetchone()
+            if riga:
+                evento = Notizia(r.descrizione, "", r.quando, FONTE_MOMENTUM, r.schema)
+                snapshot.registra_snapshot(self.db, giorno, ora, r.simbolo, evento, p,
+                                           "registrato" if riga[0] else "solo registro", r.schema,
+                                           r.rapporto, r.movimento, riga[1], lettura)
+            return bool(riga and riga[0])
+
+    def registra_scartati(self, scartati, prezzi, ora):
+        """Salva gli eventi che hanno nominato lo strumento ma non hanno superato le soglie."""
+        giorno = datetime.fromtimestamp(ora).date().isoformat()
+        with self.db:
+            for x in scartati:
+                n, simbolo = x["notizia"], x["simbolo"]
+                p = prezzi.get(simbolo)
+                if not p:
+                    continue
+                if self.db.execute("""SELECT 1 FROM segnali WHERE giorno=? AND simbolo=?
+                        AND (link=? OR titolo=? COLLATE NOCASE)""", (giorno, simbolo, n.url, n.titolo)).fetchone():
+                    continue
+                snapshot.registra_snapshot(self.db, giorno, ora, simbolo, n, p, "scartato",
+                                           x["motivo"], x["rapporto"], x["movimento"],
+                                           contesto=trend.codifica(x.get("contesto")))
 
     def compra(self, r, prezzo, ora):
         with self.db:

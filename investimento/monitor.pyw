@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import queue
 import subprocess
@@ -8,22 +9,29 @@ import time
 import tkinter as tk
 import webbrowser
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
 from diario import Diario, REGOLA
-from mercati import categoria, collega_originali, quotazioni_iex, evento_societario, raccogli, strumenti, universo, valuta
+from mercati import (categoria, collega_originali, esamina, giornaliero, notizie_strumento, quotazioni_iex,
+                     evento_societario, raccogli, strumenti, universo)
+from momentum import REGOLA_MOMENTUM, esamina_momentum
+import trend
 from avvisi_telegram import Riscontro, origine, orario, prezzo_avviso
 from segnali import numero
 from pannello_telegram import Telegram
 from verifica_scenari import verifica_scenari
 from analisi_groq import Groq
+from snapshot import aggiorna_barre
+from statistiche import aggiorna_controlli, report, testo_slippage
 try:
     from diretta import Diretta
 except ImportError:
     Diretta = None
 
 BASE = Path(__file__).resolve().parent
+LOG = logging.getLogger("monitor")
 
 
 def ora(t):
@@ -104,6 +112,9 @@ class Monitor:
         self.limite = tk.StringVar()
         self.mostra_limite()
         ttk.Button(barra_stato,textvariable=self.limite,command=self.imposta_limite).pack(side="right",padx=4)
+        self.etichetta_momentum = tk.StringVar()
+        self.mostra_momentum()
+        ttk.Button(barra_stato,textvariable=self.etichetta_momentum,command=self.cambia_momentum).pack(side="right")
         ttk.Label(barra_stato,textvariable=self.stato).pack(side="left")
         ttk.Label(root,textvariable=self.etichetta_live,padding=(12,0)).pack(anchor="w")
         ttk.Label(root,textvariable=self.telegram.stato,padding=(12,0)).pack(anchor="w")
@@ -129,10 +140,11 @@ class Monitor:
             f=ttk.Frame(tabs,padding=5)
             tabs.add(f,text=titolo)
             return f
-        self.mercato=tabella(pagina("Mercati"),[("Simbolo",90),("Strumento",175),("Tipo",90),
-            ("Prezzo",95),("Valuta",60),("Var. seduta",90),("Ora dato",130),("Stato",190)])
+        self.mercato=tabella(pagina("Mercati"),[("Simbolo",85),("Strumento",140),("Tipo",80),
+            ("Prezzo",90),("Valuta",55),("Var. seduta",80),("Intraday",65),("Giornaliero",75),
+            ("Forza rel.",75),("Ora dato",110),("Stato",150)])
         for s in self.lista:
-            self.mercato.insert("","end",iid=s.simbolo,values=(s.simbolo,s.nome,s.tipo,"—","—","—","—","In attesa"))
+            self.mercato.insert("","end",iid=s.simbolo,values=(s.simbolo,s.nome,s.tipo,"—","—","—","—","—","—","—","In attesa"))
         self.news=tabella(pagina("Notizie"),[("Pubblicata",105),("Fonte",135),("Tema",140),("Titolo",650)])
         self.news.bind("<Double-1>",lambda e:self.apri(self.links.get(self.news.focus())))
         journal=pagina("Registro")
@@ -149,6 +161,14 @@ class Monitor:
         self.commenti.configure(yscrollcommand=scroll_ai.set)
         self.commenti.pack(fill="both",expand=True)
         self.testo_ai=None
+        pagina_stat=pagina("Statistiche")
+        self.stat=tk.Text(pagina_stat,wrap="word",height=6,state="disabled")
+        scroll_stat=ttk.Scrollbar(pagina_stat,command=self.stat.yview)
+        scroll_stat.pack(side="right",fill="y")
+        self.stat.configure(yscrollcommand=scroll_stat.set)
+        self.stat.pack(fill="both",expand=True)
+        self.testo_stat=None
+        self.ultimo_stat=0
         ttk.Label(root,text="Orari locali. ¹ Stima in euro a cambio costante, dopo i costi impostati. Doppio clic su una notizia per leggerla.",
                   padding=(12,4)).pack(anchor="w")
         self.avvia_diretta()
@@ -221,7 +241,8 @@ class Monitor:
                     self.mercato.set(simbolo,"Var. seduta",f"{tick.variazione:+.2f}%")
             if nuovi_articoli:
                 notizie=self.aggiorna_notizie(adesso)
-                self.valuta_ingresso(valuta(self.lista,self.prezzi,notizie,adesso),adesso)
+                candidati,scartati=esamina(self.lista,self.prezzi,notizie,adesso)
+                self.valuta_ingresso(candidati,adesso,scartati)
         finally:
             self.root.after(500,self.leggi_diretta)
 
@@ -240,6 +261,16 @@ class Monitor:
             with self.diario.db:
                 self.diario.db.execute("UPDATE preferenze_avvisi SET massimo=?",(n,))
             self.mostra_limite()
+
+    def mostra_momentum(self):
+        self.etichetta_momentum.set("Momentum: avvisi" if self.diario.momentum_avvisi() else "Momentum: solo registro")
+
+    def cambia_momentum(self):
+        attivi = not self.diario.momentum_avvisi()
+        if attivi or messagebox.askyesno("Momentum senza notizia",
+                "Registrare i segnali momentum senza avvisarli? Le prove simulate continuano.",parent=self.root):
+            self.diario.imposta_momentum(attivi)
+            self.mostra_momentum()
 
     def parametri(self):
         x=simpledialog.askfloat("Importo","Capitale ipotetico in euro per i nuovi segnali",
@@ -327,7 +358,8 @@ class Monitor:
         pos=[r[0] for r in self.diario.db.execute("""SELECT simbolo FROM segnali WHERE
             manuale IN ('da valutare','aperta','avviso uscita') OR prova IN ('attesa','in corso')
             UNION SELECT s.simbolo FROM verifiche_scenari v JOIN segnali s ON s.id=v.segnale_id
-            WHERE v.esito IS NULL""")]
+            WHERE v.esito IS NULL
+            UNION SELECT simbolo FROM barre_giorno WHERE chiuso=0 AND fine>?""",(adesso-900,))]
         rinnova=adesso-self.ultimo_elenco>=900
         threading.Thread(target=self.leggi,args=(pos,rinnova),daemon=True).start()
         self.occupa=True
@@ -362,6 +394,8 @@ class Monitor:
             self.groq.aggiorna(self.quotazione_ai)
             if self.commenti.winfo_ismapped():
                 self.mostra_analisi()
+            if self.stat.winfo_ismapped():
+                self.mostra_statistiche(adesso)
             self.pannello(adesso)
             if adesso>=self.scadenza:
                 self.avvia_scansione()
@@ -373,9 +407,14 @@ class Monitor:
         if self.live:
             self.live.simboli=frozenset(s.simbolo for s in self.lista)
         notizie=self.aggiorna_notizie(adesso)
-        candidati=valuta(self.lista,self.prezzi,notizie,adesso)
-        if notizie and any(s.tipo=="azione" and s.simbolo in self.prezzi and self.prezzi[s.simbolo].fresco(adesso)
-                           for s in self.lista):
+        candidati,scartati=esamina(self.lista,self.prezzi,notizie,adesso)
+        freschi=any(s.tipo=="azione" and s.simbolo in self.prezzi and self.prezzi[s.simbolo].fresco(adesso)
+                    for s in self.lista)
+        if freschi:
+            with self.diario.db:
+                self.diario.db.execute("INSERT OR IGNORE INTO giorni_regola VALUES (?,?)",
+                                       (datetime.fromtimestamp(adesso).date().isoformat(),REGOLA_MOMENTUM))
+        if notizie and freschi:
             with self.diario.db:
                 giorno=datetime.fromtimestamp(adesso).date().isoformat()
                 self.diario.db.execute("INSERT OR IGNORE INTO giorni_regola VALUES (?,?)",(giorno,REGOLA))
@@ -388,7 +427,7 @@ class Monitor:
             tree.delete(*tree.get_children())
         for s in self.lista:
             p=self.prezzi.get(s.simbolo)
-            valori=[s.simbolo,s.nome,s.tipo,"—","—","—","—","Fonte indisponibile"]
+            valori=[s.simbolo,s.nome,s.tipo,"—","—","—","—","—","—","—","Fonte indisponibile"]
             if p:
                 t,last,_=p.barre[-1]
                 delta=(f"{(last/p.precedente-1)*100:+.2f}%" if p.precedente and p.precedente>0 else "—")
@@ -398,11 +437,58 @@ class Monitor:
                     stato="Barra recente · indicativa"
                 else:
                     stato="Ritardato o discontinuo"
-                valori=[s.simbolo,s.nome,s.tipo,f"{last:,.4f}",p.valuta,delta,ora(t+60),stato]
+                valori=[s.simbolo,s.nome,s.tipo,f"{last:,.4f}",p.valuta,delta,*self.colonne_trend(s,adesso),ora(t+60),stato]
             self.mercato.insert("","end",iid=s.simbolo,values=valori)
         for fonte in sorted(set(letture)|set(errori)):
             self.fonti.insert("","end",values=(fonte,ora(letture.get(fonte)),errori.get(fonte,"Lettura riuscita")))
-        self.valuta_ingresso(candidati,adesso)
+        self.valuta_ingresso(candidati,adesso,scartati)
+        self.valuta_momentum(notizie,adesso)
+        self.misure(adesso)
+
+    def contesto(self,simbolo,adesso):
+        # La lettura del trend non deve mai fermare scansione o registrazione.
+        try:
+            return trend.contesto(simbolo,self.prezzi,adesso,giornaliero(simbolo))
+        except Exception:
+            LOG.exception("lettura del trend di %s",simbolo)
+            return None
+
+    def colonne_trend(self,s,adesso):
+        if s.tipo not in ("azione","indice"):
+            return "—","—","—"
+        c=self.contesto(s.simbolo,adesso)
+        if not c:
+            return "—","—","—"
+        i,g,f=c["intraday"],c["giornaliero"],c["forza_relativa"]
+        return (trend.FRECCE[i["direzione"]] if i else "—",
+                trend.FRECCE[g["direzione"]] if g else "—",
+                f"{f*100:+.1f} pt" if f is not None and s.tipo=="azione" else "—")
+
+    def misure(self,adesso):
+        # Le misure non devono mai poter fermare la scansione: gli errori vanno solo nel log.
+        try:
+            aggiorna_barre(self.diario.db,self.prezzi,adesso)
+            aggiorna_controlli(self.diario.db,adesso)
+        except Exception:
+            LOG.exception("aggiornamento di barre e controlli")
+
+    def mostra_statistiche(self,adesso):
+        if adesso-self.ultimo_stat<10:
+            return
+        self.ultimo_stat=adesso
+        try:
+            contenuto=report(self.diario.db)
+        except Exception:
+            LOG.exception("calcolo delle statistiche")
+            contenuto="Statistiche non disponibili: l'errore è nel file monitor.log."
+        if contenuto!=self.testo_stat:
+            self.testo_stat=contenuto
+            posizione=self.stat.yview()[0]
+            self.stat.configure(state="normal")
+            self.stat.delete("1.0","end")
+            self.stat.insert("end",contenuto)
+            self.stat.configure(state="disabled")
+            self.stat.yview_moveto(posizione)
 
     def aggiorna_notizie(self,adesso):
         self.news_live={u:n for u,n in self.news_live.items() if n.quando>=adesso-86400}
@@ -415,10 +501,18 @@ class Monitor:
             self.links[key]=n.url
         return notizie
 
-    def valuta_ingresso(self,candidati,adesso):
+    def valuta_ingresso(self,candidati,adesso,scartati=()):
+        if scartati:
+            try:
+                for x in scartati:
+                    x["contesto"]=self.contesto(x["simbolo"],adesso)
+                self.diario.registra_scartati(scartati,self.prezzi,adesso)
+            except Exception:
+                LOG.exception("registrazione dei candidati scartati")
         notificati=[]
         for candidato in candidati:
-            if self.diario.registra(candidato,self.prezzi,adesso,self.capitale,self.costi):
+            if self.diario.registra(candidato,self.prezzi,adesso,self.capitale,self.costi,
+                                    self.contesto(candidato[2],adesso)):
                 notificati.append(candidato[2])
                 if self.groq.chiave:
                     simbolo=candidato[2]
@@ -429,6 +523,25 @@ class Monitor:
             self.scelta.set("")
             self.avvisa("Nuovi segnali · "+", ".join(notificati))
             self.telegram.aggiorna()
+
+    def valuta_momentum(self,notizie,adesso):
+        # Errori qui non devono fermare la scansione: finiscono nel log.
+        try:
+            azioni=[s for s in self.lista if s.tipo=="azione"]
+            con_notizia=frozenset(s.simbolo for s in azioni if notizie_strumento(s,notizie,adesso,5400))
+            volumi={s.simbolo:trend.volume_medio(giornaliero(s.simbolo),self.prezzi[s.simbolo].inizio)
+                    for s in azioni if s.simbolo in self.prezzi}
+            notificati=[]
+            for rottura in esamina_momentum(azioni,self.prezzi,adesso,con_notizia,volumi):
+                if self.diario.registra_momentum(rottura,self.prezzi,adesso,self.capitale,self.costi,
+                                                 self.contesto(rottura.simbolo,adesso)):
+                    notificati.append(f"{rottura.simbolo} ({rottura.schema})")
+            if notificati:
+                self.scelta.set("")
+                self.avvisa("Momentum senza notizia · "+", ".join(notificati))
+                self.telegram.aggiorna()
+        except Exception:
+            LOG.exception("valutazione dei segnali momentum")
 
     def quotazione_ai(self,r,quando):
         simbolo=r["simbolo"]
@@ -507,8 +620,15 @@ class Monitor:
         stato=r["manuale"] if r else None
         if r:
             self.segnale.set(f'{r["simbolo"]}  ·  {stato}  ·  {ora(r["segnale"])}')
-            info=(f'{r["titolo"]}\nDal prezzo precedente alla notizia {r["variazione"]:+.1%}, '
-                  f'volume {r["volume"]:.1f}×. Riferimento {r["prezzo"]:.4f} {r["valuta"]}.')
+            if r["regola"]==REGOLA_MOMENTUM:
+                info=(f'{REGOLA_MOMENTUM} · {r["titolo"]}\nRialzo {r["variazione"]:+.1%}. '
+                      f'Riferimento {r["prezzo"]:.4f} {r["valuta"]}. Nessun titolo recente riconosciuto sulla società.')
+            else:
+                info=(f'{r["titolo"]}\nDal prezzo precedente alla notizia {r["variazione"]:+.1%}, '
+                      f'volume {r["volume"]:.1f}×. Riferimento {r["prezzo"]:.4f} {r["valuta"]}.')
+            lettura=trend.testo(trend.decodifica(r["contesto"]))
+            if lettura:
+                info+="\n"+lettura+"."
             if r["acquisto"]:
                 info+=f'  Obiettivo {r["acquisto"]*1.05:.4f} · soglia bassa {r["acquisto"]*.99:.4f} {r["valuta"]}.'
             if r["motivo"]:
@@ -529,31 +649,37 @@ class Monitor:
                                            stato in ("aperta","avviso uscita"),bool(r))):
             self.bottoni[k].state(["!disabled" if enabled else "disabled"])
         self.storia.delete(*self.storia.get_children())
-        stime=[]
-        obiettivi=perdite=incomplete=in_corso=concluse=0
+        conti={regola:dict(stime=[],obiettivi=0,perdite=0,incomplete=0,in_corso=0,concluse=0)
+               for regola in (REGOLA,REGOLA_MOMENTUM)}
         for x in righe:
             rendimento=x["uscita"]/x["entrata"]-1 if x["uscita"] and x["entrata"] else None
             manuale=x["vendita"]/x["acquisto"]-1 if x["vendita"] else None
             euro=(rendimento*x["capitale"]-x["costi"] if rendimento is not None and x["costi"] is not None else None)
-            if x["regola"] == REGOLA:
+            c=conti.get(x["regola"])
+            if c:
                 if rendimento is not None:
-                    concluse+=1
-                    obiettivi+=int(x["prova"]=="Obiettivo +5%")
-                    perdite+=int(rendimento<0)
+                    c["concluse"]+=1
+                    c["obiettivi"]+=int(x["prova"]=="Obiettivo +5%")
+                    c["perdite"]+=int(rendimento<0)
                     if euro is not None:
-                        stime.append(euro)
+                        c["stime"].append(euro)
                 elif x["prova"] in ("attesa","in corso"):
-                    in_corso+=1
+                    c["in_corso"]+=1
                 else:
-                    incomplete+=1
+                    c["incomplete"]+=1
             self.storia.insert("","end",iid=str(x["id"]),values=(ora(x["segnale"]),x["simbolo"],x["manuale"],x["prova"],
                 f"{rendimento:+.2%}" if rendimento is not None else "—",f"{euro:+.2f}" if euro is not None else "—",
                 f"{manuale:+.2%}" if manuale is not None else "—",x["valuta"],x["regola"]))
-        giorni=self.diario.db.execute("SELECT COUNT(*) FROM giorni_regola WHERE regola=?",(REGOLA,)).fetchone()[0]
-        riepilogo=(f'{REGOLA} · {giorni} giorni osservati anche parzialmente · {concluse} prove concluse · '
-                   f'{obiettivi} a obiettivo · {perdite} in perdita lorda · {incomplete} incomplete · {in_corso} in corso')
-        if concluse and len(stime)==concluse and not (incomplete or in_corso):
-            riepilogo+=f' · media per candidato dopo i costi stimati {sum(stime)/concluse:+.2f} €'
+        parti=[]
+        for regola,c in conti.items():
+            giorni=self.diario.db.execute("SELECT COUNT(*) FROM giorni_regola WHERE regola=?",(regola,)).fetchone()[0]
+            testo=(f'{regola} · {giorni} giorni osservati anche parzialmente · {c["concluse"]} prove concluse · '
+                   f'{c["obiettivi"]} a obiettivo · {c["perdite"]} in perdita lorda · {c["incomplete"]} incomplete · '
+                   f'{c["in_corso"]} in corso')
+            if c["concluse"] and len(c["stime"])==c["concluse"] and not (c["incomplete"] or c["in_corso"]):
+                testo+=f' · media per candidato dopo i costi stimati {sum(c["stime"])/c["concluse"]:+.2f} €'
+            parti.append(testo)
+        riepilogo="\n".join(parti)
         esclusi=sum(x["giorno"]==oggi and not x["avvisato"] for x in righe)
         self.risultati.set(riepilogo+f" · Esclusi dal limite oggi: {esclusi}. Doppio clic per prezzi alla consegna e fonte.")
 
@@ -562,9 +688,15 @@ class Monitor:
             return
         r=self.diario.db.execute("SELECT * FROM segnali WHERE id=?",(identificativo,)).fetchone()
         righe=[r["titolo"] or "Titolo indisponibile",
-               origine(r) if r["pubblicata"] and r["link"] else "Fonte storica indisponibile.",
+               (f'{REGOLA_MOMENTUM} · rottura alle {orario(r["pubblicata"])} · nessun titolo recente riconosciuto.'
+                if r["regola"]==REGOLA_MOMENTUM else
+                origine(r) if r["pubblicata"] and r["link"] else "Fonte storica indisponibile."),
                f'Prezzo al segnale {r["prezzo"]:.4f} {r["valuta"]}' if r["prezzo"] else "Prezzo al segnale indisponibile."]
+        lettura=trend.testo(trend.decodifica(r["contesto"]))
+        righe.append(lettura+" (al segnale)." if lettura else "Lettura del trend non salvata per questo segnale.")
+        riscontri={}
         for a in self.diario.db.execute("SELECT * FROM riscontri_avviso WHERE segnale_id=? ORDER BY accettato",(identificativo,)):
+            riscontri[a["tipo"]]=a
             q = Riscontro(a["fonte"],a["ora_prezzo"],a["denaro"],a["lettera"],a["ultimo"]) if a["fonte"] else None
             righe.append(f'Telegram ha accettato l’avviso di {a["tipo"]} alle {orario(a["accettato"])}. '
                          +prezzo_avviso(dict(r,tipo=a["tipo"]),q))
@@ -585,6 +717,9 @@ class Monitor:
                     righe.append("Prova dalla consegna · "+(a["esito"] or "in corso"))
             if a["tipo"]=="uscita" and a["denaro"] and r["vendita"]:
                 righe.append(f'Vendita manuale {r["vendita"]:.4f} ({r["vendita"]/a["denaro"]-1:+.2%} dal denaro).')
+        scostamenti=testo_slippage(r,riscontri.get("ingresso"),riscontri.get("uscita"))
+        if scostamenti:
+            righe.append("Slippage reale\n"+"\n".join(scostamenti))
         win=tk.Toplevel(self.root)
         win.title("Dettaglio segnale · "+r["simbolo"])
         ttk.Label(win,text="\n\n".join(righe),wraplength=660,padding=12).pack()
@@ -627,6 +762,10 @@ class Monitor:
 
 
 if __name__=="__main__":
+    registro_log=RotatingFileHandler(BASE/"monitor.log",maxBytes=500_000,backupCount=2,encoding="utf-8")
+    registro_log.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    LOG.addHandler(registro_log)
+    LOG.setLevel(logging.INFO)
     root=tk.Tk()
     try:
         monitor = Monitor(root)

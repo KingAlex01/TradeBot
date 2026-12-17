@@ -1,12 +1,16 @@
 """Secondo parere sulle notizie con dati pubblici raccolti dal monitor."""
 import json
+import os
 import queue
 import threading
 import time
-import tkinter as tk
 import webbrowser
 from datetime import datetime, timezone
-from tkinter import ttk
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except ImportError:  # server senza interfaccia grafica
+    tk = ttk = None
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -115,6 +119,18 @@ def analizza(chiave, dati):
     return "\n".join(righe)
 
 
+class Testo:
+    """Sostituto di tk.StringVar quando il bot gira senza finestra."""
+    def __init__(self, value=""):
+        self.valore = value
+
+    def set(self, valore):
+        self.valore = valore
+
+    def get(self):
+        return self.valore
+
+
 class Groq:
     def __init__(self, root, db):
         self.root, self.db = root, db
@@ -129,16 +145,16 @@ class Groq:
                 dati TEXT, creata REAL, scade REAL, stato TEXT DEFAULT 'attesa', risposta TEXT,
                 ricevuta REAL, prezzo REAL, ora_prezzo REAL, chat INTEGER,
                 UNIQUE(segnale_id,tipo,titolo))""")
-        self.chiave = None
+        self.chiave = os.environ.get("GROQ_API_KEY", "").strip() or None
         config = db.execute("SELECT chiave FROM groq_config WHERE id=1").fetchone()
-        stato = "Groq da collegare"
-        if config:
+        stato = "Groq collegato" if self.chiave else "Groq da collegare"
+        if config and not self.chiave:
             try:
                 self.chiave = proteggi(config[0], decripta=True).decode()
                 stato = "Groq collegato"
             except Exception:
                 stato = "Groq · reinserisci la chiave"
-        self.stato = tk.StringVar(value=stato)
+        self.stato = tk.StringVar(value=stato) if root is not None else Testo(stato)
 
     def aggiungi(self, r, tipo, n, prezzi, ora):
         if not self.chiave:

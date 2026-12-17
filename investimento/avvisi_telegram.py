@@ -1,6 +1,7 @@
 """Collegamento privato a Telegram e coda persistente degli avvisi del monitor."""
 import ctypes
 import json
+import os
 import re
 import secrets
 import time
@@ -9,6 +10,8 @@ from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from mercati import positivo
+from momentum import REGOLA_MOMENTUM
+import trend
 from grafico_mercato import grafico_con_scenario
 from verifica_scenari import prepara_verifiche, registra_scenario, testo_verifica
 from dataclasses import dataclass
@@ -58,8 +61,22 @@ def api(token, metodo, **campi):
     return doc["result"]
 
 
+WINDOWS = os.name == "nt"
+
+
+def token_telegram(protetto):
+    """Token del bot: dalla variabile TELEGRAM_TOKEN (server) o dalla protezione Windows (PC)."""
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    if token:
+        return token
+    return proteggi(protetto, decripta=True).decode()
+
+
 def proteggi(dati, decripta=False):
-    """DPAPI con chiave dell'utente Windows corrente."""
+    """DPAPI con chiave dell'utente Windows corrente. Fuori da Windows le chiavi arrivano dalle
+    variabili d'ambiente e non vengono salvate nel database."""
+    if not WINDOWS:
+        raise ErroreTelegram("Protezione Windows assente: usa le variabili d'ambiente")
     class Blob(ctypes.Structure):
         _fields_ = [("size",wintypes.DWORD),("data",ctypes.c_void_p)]
 
@@ -103,7 +120,7 @@ def associa(token, coda, annulla):
                 chat = privato(u, codice)
                 if chat and not annulla.is_set():
                     api(token, "sendMessage", chat_id=chat, text="Collegamento verificato. Questa chat riceverà gli avvisi del monitor mercati.")
-                    coda.put(("collegato", (nome, chat, proteggi(token.encode()))))
+                    coda.put(("collegato", (nome, chat, proteggi(token.encode()) if WINDOWS else b"")))
                     return
         if not annulla.is_set():
             coda.put(("errore", "Codice scaduto. Avvia un nuovo collegamento."))
@@ -208,10 +225,18 @@ def testo(r,q=None):
         return (f'Uscita da valutare · {r["simbolo"]}\n{r["motivo"]}\n'
                 f'Acquisto registrato {r["acquisto"]:.4f} {r["valuta"]}.\n'
                 f'Avviso delle {orario(r["creato"])}. {prezzo_avviso(r,q)}')
+    lettura = trend.testo(trend.decodifica(trend.colonna(r)))
+    if trend.colonna(r, "regola") == REGOLA_MOMENTUM:
+        return (f'Ingresso da valutare · {r["simbolo"]} · {REGOLA_MOMENTUM}\n{r["titolo"][:600]}\n'
+                f'Rottura {orario(r["pubblicata"])} · segnale {orario(r["segnale"])}\n'
+                f'Prezzo indicativo {r["prezzo"]:.4f} {r["valuta"]} · rialzo {r["variazione"]:+.2%}\n'
+                + (lettura[:700]+'\n' if lettura else '') +
+                f'Valido fino alle {orario(r["scade"])} (ora del PC).\n{prezzo_avviso(r,q)}\n'
+                'Nessun titolo recente riconosciuto sulla società: controlla le notizie prima di decidere.')
     return (f'Ingresso da valutare · {r["simbolo"]}\n{r["titolo"][:600]}\n'
             f'Pubblicazione {orario(r["pubblicata"])} · segnale {orario(r["segnale"])}\n'
             f'Prezzo indicativo {r["prezzo"]:.4f} {r["valuta"]} · movimento {r["variazione"]:+.2%} '
-            f'· volume {r["volume"]:.1f}×\nValido fino alle {orario(r["scade"])} (ora del PC). '
+            f'· volume {r["volume"]:.1f}×\n' + (lettura[:700]+'\n' if lettura else '') + f'Valido fino alle {orario(r["scade"])} (ora del PC). '
             f'\n{prezzo_avviso(r,q)}\n{origine(r)}')
 
 
@@ -272,13 +297,14 @@ def consegna(db, osserva=None, prezzi_grafico=None):
                 pass
         return None
     try:
-        token = proteggi(r["token"], decripta=True).decode()
+        token = token_telegram(r["token"])
         prima = osservazione(time.time(),True)
         scade=r["scade"]
         if foto:
             mercato=prezzi_grafico(r["simbolo"]) if prezzi_grafico else None
             png,didascalia,previsione=grafico_con_scenario(mercato,r["simbolo"],r["valuta"],r["fine"],time.time(),
-                                                          evento["pubblicata"],evento["titolo"])
+                                                          evento["pubblicata"],evento["titolo"],
+                                                          etichetta=evento.get("etichetta","Notizia"))
             if png:
                 scade=min(scade,mercato.barre[-1][0]+150)
         if verifica or foto:
@@ -318,6 +344,8 @@ def consegna(db, osserva=None, prezzi_grafico=None):
             evento = (json.loads(r["evento_grafico"]) if r["evento_grafico"] else
                       {"pubblicata":r["pubblicata"],"titolo":r["titolo"]} if r["tipo"]=="ingresso" else None)
             if evento:
+                if r["tipo"]=="ingresso" and trend.colonna(r,"regola")==REGOLA_MOMENTUM:
+                    evento["etichetta"]="Rottura"
                 evento.update(chat=r["chat"],messaggio=ricevuta.get("message_id") if isinstance(ricevuta,dict) else None)
                 db.execute("""INSERT OR IGNORE INTO telegram_coda(segnale_id,tipo,creato,scade,evento_grafico)
                     VALUES(?,?,?,?,?)""",(r["segnale_id"],"Grafico "+r["tipo"],accettato,r["scade"],json.dumps(evento)))

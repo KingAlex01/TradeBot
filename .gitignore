@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Dati locali del monitor: segnali, prove e credenziali protette restano sul dispositivo.
+# Nota: mercati.sqlite3 era gia' nel repository; per smettere di pubblicarlo serve
+# anche "git rm --cached investimento/mercati.sqlite3".
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+registro.sqlite3
+
+# Log
+*.log
+*.log.*
+
+# Configurazione con le chiavi del server
+tradebot.env

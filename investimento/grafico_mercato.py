@@ -104,12 +104,12 @@ def lettura_scenario(serie, esito, pubblicata, titolo):
     return scelta,dettagli
 
 
-def grafico(prezzi,simbolo,valuta,fine,ora,pubblicata,titolo,simulato=False):
-    png,testo,_=grafico_con_scenario(prezzi,simbolo,valuta,fine,ora,pubblicata,titolo,simulato)
+def grafico(prezzi,simbolo,valuta,fine,ora,pubblicata,titolo,simulato=False,etichetta="Notizia"):
+    png,testo,_=grafico_con_scenario(prezzi,simbolo,valuta,fine,ora,pubblicata,titolo,simulato,etichetta)
     return png,testo
 
 
-def grafico_con_scenario(prezzi,simbolo,valuta,fine,ora,pubblicata,titolo,simulato=False):
+def grafico_con_scenario(prezzi,simbolo,valuta,fine,ora,pubblicata,titolo,simulato=False,etichetta="Notizia"):
     serie=storico(prezzi,valuta,fine,ora)
     if len(serie)<2:
         return None,f"{simbolo} · Grafico indisponibile: servono chiusure consecutive recenti della stessa seduta.",None
@@ -138,7 +138,7 @@ def grafico_con_scenario(prezzi,simbolo,valuta,fine,ora,pubblicata,titolo,simula
     if serie[0][0]-60<=pubblicata<=ultimo:
         evento=(pubblicata-ultimo)/60
         assi.axvline(evento,color="#774285",linestyle=":",linewidth=1.6)
-        assi.text(evento,.97," Notizia",transform=assi.get_xaxis_transform(),va="top",color="#774285")
+        assi.text(evento,.97," "+etichetta,transform=assi.get_xaxis_transform(),va="top",color="#774285")
     esito=livelli(serie)
     minuti=min(10,int((fine-ultimo)//60))
     ora_dato=datetime.fromtimestamp(ultimo).strftime("%d/%m/%Y %H:%M")

@@ -14,6 +14,8 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from datetime import datetime
 
+from trend import Giornaliero
+
 
 FONTI = {
     "Federal Reserve": "https://www.federalreserve.gov/feeds/press_all.xml",
@@ -21,6 +23,7 @@ FONTI = {
     "MarketWatch": "https://feeds.content.dowjones.io/public/rss/mw_topstories",
     "NVIDIA Newsroom": "https://nvidianews.nvidia.com/cats/press_release.xml",
     "Apple Newsroom": "https://www.apple.com/newsroom/rss-feed.rss",
+    "PR Newswire": "https://www.prnewswire.com/rss/news-releases-list.rss",
 }
 
 
@@ -96,6 +99,31 @@ class Notizia:
     editore: str = ""
     originale: str = ""
     ora_originale: float | None = None
+    ticker: tuple = ()  # simboli citati: «(NASDAQ: XYZ)», «$XYZ» o dichiarati dal feed
+
+
+# «(NASDAQ: NVDA)», «NYSE: F», «(BIT: ENI)» e cashtag «$NVDA».
+TICKER_BORSA = re.compile(
+    r"\(?\b(?:NASDAQ|Nasdaq|NYSE(?:\s+American|\s+Arca)?|NYSE\s+MKT|AMEX|OTC(?:QX|QB|\s+Pink)?|TSXV?|CSE|LSE|"
+    r"BIT|ETR|XETRA|EPA|AMS|SIX|TYO|HKEX|ASX|TWSE)\s*:\s*([A-Z][A-Z0-9]{0,5}(?:\.[A-Z])?)\b\)?")
+CASHTAG = re.compile(r"(?<![\w$])\$([A-Z]{1,5})(?![\w])")
+
+
+def ticker_citati(*testi):
+    """Ticker citati nei testi, in maiuscolo e senza duplicati, nell'ordine in cui compaiono."""
+    visti = []
+    for testo in testi:
+        for t in [*TICKER_BORSA.findall(testo or ""), *CASHTAG.findall(testo or "")]:
+            if t not in visti:
+                visti.append(t)
+    return tuple(visti)
+
+
+def radice_ticker(simbolo):
+    """Ticker di borsa senza suffisso Yahoo (ENI.MI -> ENI). None per indici, cambi e cripto."""
+    if any(c in simbolo for c in "^=-"):
+        return None
+    return simbolo.split(".")[0].upper()
 
 
 PERCORSI_UFFICIALI = {
@@ -253,7 +281,9 @@ def notizie(nome, url):
         except (ValueError,TypeError):
             continue
         if titolo and link.startswith(("https://","http://")):
-            out.append(provenienza(Notizia(titolo,link,data,nome,nome),diretta_ufficiale=ufficiale and bool(pubblicata)))
+            sommario = (item.findtext(ns+"summary") or "") + " " + (item.findtext(ns+"content") or "")
+            out.append(provenienza(Notizia(titolo,link,data,nome,nome,ticker=ticker_citati(titolo,sommario)),
+                                   diretta_ufficiale=ufficiale and bool(pubblicata)))
     for item in root.findall(".//item"):
         try:
             titolo = (item.findtext("title") or "").strip()
@@ -262,7 +292,8 @@ def notizie(nome, url):
             if titolo and link.startswith(("https://", "http://")):
                 editore = item.findtext("source") or urlsplit(link).hostname or nome
                 corpo = (item.findtext("description") or "")+" "+(item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or "")
-                out.append(provenienza(Notizia(titolo,link,data,nome,editore),corpo,ufficiale))
+                out.append(provenienza(Notizia(titolo,link,data,nome,editore,ticker=ticker_citati(titolo,corpo)),
+                                       corpo,ufficiale))
         except (ValueError, TypeError, OverflowError):
             continue
     if not out:
@@ -343,6 +374,54 @@ def quotazioni(simbolo):
                   meta.get("exchangeDataDelayedBy"), barre, meta.get("chartPreviousClose"))
 
 
+# Storico giornaliero per simbolo: (giorno locale della lettura, Giornaliero o None, prossimo tentativo).
+GIORNALIERI = {}
+RIPROVA_GIORNALIERO = 1800
+
+
+def storico_giornaliero(simbolo):
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/" + quote(simbolo, safe="")
+    data = json.loads(scarica(url + "?interval=1d&range=1y"))
+    chart = data["chart"]["result"]
+    if not chart:
+        raise ValueError("Nessuno storico giornaliero")
+    r = chart[0]
+    q = r["indicators"]["quote"][0]
+    barre = [(int(t), c, h if positivo(h) else None, v or 0) for t, c, h, v in
+             zip(r.get("timestamp", []), q.get("close") or [], q.get("high") or [], q.get("volume") or [])
+             if positivo(c)]
+    if len(barre) < 20:
+        raise ValueError("Storico giornaliero troppo breve")
+    return Giornaliero(barre)
+
+
+def giornaliero(simbolo):
+    """Storico giornaliero in memoria, senza rete. None se non ancora letto."""
+    voce = GIORNALIERI.get(simbolo)
+    return voce[1] if voce else None
+
+
+def giornalieri_da_leggere(simboli, ora):
+    oggi = datetime.fromtimestamp(ora).date()
+    out = []
+    for s in simboli:
+        voce = GIORNALIERI.get(s)
+        if voce is None or (voce[0] != oggi and ora >= voce[2]):
+            out.append(s)
+    return out
+
+
+def salva_giornaliero(simbolo, dati, ora, errore=False):
+    precedente = GIORNALIERI.get(simbolo)
+    if errore:
+        # Conserva lo storico gia' letto e riprova piu' tardi.
+        GIORNALIERI[simbolo] = (precedente[0] if precedente else None,
+                                precedente[1] if precedente else None, ora+RIPROVA_GIORNALIERO)
+    else:
+        # Si rilegge al cambio di data locale, senza attese.
+        GIORNALIERI[simbolo] = (datetime.fromtimestamp(ora).date(), dati, ora)
+
+
 def raccogli(lista):
     fonti = dict(FONTI)
     azioni = [s.simbolo for s in lista if s.tipo == "azione"]
@@ -353,8 +432,17 @@ def raccogli(lista):
     with ThreadPoolExecutor(max_workers=5) as pool:
         lavori = {pool.submit(notizie, nome, url): ("news", nome) for nome, url in fonti.items()}
         lavori.update({pool.submit(quotazioni, s.simbolo): ("prezzo", s.simbolo) for s in lista})
+        lavori.update({pool.submit(storico_giornaliero, s): ("giornaliero", s)
+                       for s in giornalieri_da_leggere(azioni, time.time())})
         for futuro in as_completed(lavori):
             tipo, nome = lavori[futuro]
+            if tipo == "giornaliero":
+                try:
+                    salva_giornaliero(nome, futuro.result(), time.time())
+                except Exception as e:
+                    salva_giornaliero(nome, None, time.time(), errore=True)
+                    errori["Storico giornaliero · "+nome] = str(e)[:160]
+                continue
             try:
                 valore = futuro.result()
                 if tipo == "prezzo":
@@ -372,15 +460,28 @@ def raccogli(lista):
 
 
 def notizie_strumento(s, articoli, ora, finestra):
+    """Notizie recenti che nominano lo strumento nel titolo o ne citano il ticker."""
     alias = [re.escape(a.strip()) for a in s.alias.split("|") if a.strip()]
-    if not alias:
+    radice = radice_ticker(s.simbolo) if s.tipo == "azione" else None
+    if not alias and not radice:
         return []
-    pattern = r"(?<!\w)(?:" + "|".join(alias) + r")(?!\w)"
-    return [n for n in articoli if 0 <= ora-n.quando <= finestra and re.search(pattern,n.titolo,re.I)]
+    pattern = re.compile(r"(?<!\w)(?:" + "|".join(alias) + r")(?!\w)", re.I) if alias else None
+    return [n for n in articoli if 0 <= ora-n.quando <= finestra and
+            ((pattern and pattern.search(n.titolo)) or (radice and radice in n.ticker))]
+
+
+SOGLIA_MOVIMENTO = 0.01
+SOGLIA_VOLUME = 1.5
 
 
 def valuta(lista, prezzi, articoli, ora):
-    segnali = []
+    return esamina(lista, prezzi, articoli, ora)[0]
+
+
+def esamina(lista, prezzi, articoli, ora):
+    """Ritorna (segnali, scartati). Gli scartati hanno nominato lo strumento con un evento
+    societario e dati sufficienti, ma non hanno superato le soglie di prezzo o volume."""
+    segnali, scartati = [], []
     for s in lista:
         p = prezzi.get(s.simbolo)
         if s.tipo != "azione" or not p or not p.valuta or not p.fresco(ora) or p.fine - ora < 900:
@@ -402,6 +503,13 @@ def valuta(lista, prezzi, articoli, ora):
             prezzo = dopo[-1][1]
             movimento = prezzo/prima[-1][1]-1
             rapporto = (dopo[-1][2]+dopo[-2][2])/(2*vol) if vol else 0
-            if movimento >= 0.01 and rapporto >= 1.5:
+            basso_movimento = movimento < SOGLIA_MOVIMENTO
+            basso_volume = rapporto < SOGLIA_VOLUME
+            if not basso_movimento and not basso_volume:
                 segnali.append((rapporto, movimento, s.simbolo, n))
-    return sorted(segnali, key=lambda x: (-x[0], -x[1], x[2]))
+            else:
+                motivo = ("rialzo e volume sotto soglia" if basso_movimento and basso_volume else
+                          "rialzo sotto soglia" if basso_movimento else "volume sotto soglia")
+                scartati.append(dict(simbolo=s.simbolo, notizia=n, motivo=motivo,
+                                     rapporto=rapporto, movimento=movimento))
+    return sorted(segnali, key=lambda x: (-x[0], -x[1], x[2])), scartati
