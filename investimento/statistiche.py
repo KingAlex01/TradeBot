@@ -301,6 +301,8 @@ def report(db):
     if _conteggio(db, "SELECT COUNT(*) FROM segnali WHERE regola=?", (REGOLA_MOMENTUM,)):
         t += ["", "="*60, ""] + report_regola(db, REGOLA_MOMENTUM)
     t += ["", "="*60, ""]
+    from portafogli import Portafogli
+    t += [Portafogli(db).testo(time.time()), "", "="*60, ""]
     t += report_slippage(db)
     return "\n".join(t)
 

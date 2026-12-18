@@ -11,6 +11,7 @@ Gli invii programmati sono annotati nel database, cosi' un riavvio non li ripete
 from datetime import datetime, time as orario_giorno
 
 from momentum import REGOLA_MOMENTUM
+from portafogli import Portafogli
 from statistiche import report
 
 MINUTI_SENZA_SCANSIONE = 10
@@ -18,6 +19,7 @@ SCANSIONI_FONTI = 5
 QUOTA_FONTI = 0.5
 SERALE = orario_giorno(22, 30)
 SETTIMANALE = (5, orario_giorno(10, 0))   # sabato
+MENSILE = orario_giorno(9, 0)             # il primo del mese, per il mese precedente
 
 
 def prepara(db):
@@ -51,6 +53,11 @@ def riepilogo_giorno(db, giorno, scansioni=None):
     scartati = db.execute("SELECT COUNT(*) FROM snapshot_candidati WHERE giorno=? AND esito='scartato'",
                           (giorno,)).fetchone()[0]
     righe.append(f"Notizie su titoli seguiti scartate per prezzo o volume: {scartati}")
+    portafogli = Portafogli(db)
+    oggi = portafogli.operazioni("avvisi", giorno, giorno)
+    if oggi:
+        righe.append("Portafogli virtuali oggi (segnali avvisati):")
+        righe += ["  " + x for x in portafogli.righe_totali(oggi)]
     aperta = db.execute("SELECT simbolo,acquisto,valuta FROM segnali WHERE manuale IN ('aperta','avviso uscita')").fetchone()
     if aperta:
         righe.append(f'Posizione registrata ancora aperta: {aperta["simbolo"]} a {aperta["acquisto"]:.4f} {aperta["valuta"]}')
@@ -103,6 +110,11 @@ class Sorveglianza:
         if adesso.weekday() == giorno_sett and adesso.time() >= ora_sett and not self.gia_inviato("settimanale", settimana):
             self.segna("settimanale", settimana, ora)
             messaggi.append("Report settimanale\n\n" + report(self.db))
+        mese = f"{adesso.year:04d}-{adesso.month:02d}"
+        if adesso.day == 1 and adesso.time() >= MENSILE and not self.gia_inviato("mensile", mese):
+            self.segna("mensile", mese, ora)
+            anno, precedente = (adesso.year, adesso.month-1) if adesso.month > 1 else (adesso.year-1, 12)
+            messaggi.append(Portafogli(self.db).report_mensile(anno, precedente))
         return messaggi
 
     def _allarme(self, nome, attivo, testo, rientro):

@@ -43,6 +43,7 @@ AIUTO = """Comandi disponibili
 /trend SIMBOLO · lettura del trend di uno strumento
 /statistiche · riepilogo delle prove
 /riepilogo · riepilogo di oggi (arriva anche da solo alle 22:30 nei giorni feriali)
+/portafoglio · saldo dei portafogli virtuali da 1000 € finti per segnale
 /momentum on|off · avvisi della regola momentum o solo registro
 /limite N · massimo di avvisi al giorno (0 = tutti)
 I prezzi accettano la virgola. Il bot non invia ordini al broker."""
@@ -120,6 +121,8 @@ def esegui_comando(m, testo, adesso=None):
             return testo_segnali(m, adesso)
         if comando == "/statistiche":
             return report(db)
+        if comando == "/portafoglio":
+            return m.portafogli.testo(adesso)
         if comando == "/riepilogo":
             return riepilogo_giorno(db, datetime.fromtimestamp(adesso).date().isoformat())
         if comando == "/trend":
@@ -202,6 +205,14 @@ class Comandi:
                 msg = u.get("message") or {}
                 if (msg.get("chat") or {}).get("id") == self.chat and msg.get("text"):
                     self.arrivati.put(msg["text"])
+
+    def foto(self, png, didascalia=""):
+        def invia():
+            try:
+                api(self.token, "sendPhoto", chat_id=self.chat, photo=png, caption=didascalia[:1000])
+            except ErroreTelegram as e:
+                LOG.warning("foto Telegram non inviata · %s", e)
+        threading.Thread(target=invia, daemon=True).start()
 
     def rispondi(self, testo):
         def invia():
@@ -325,9 +336,12 @@ def servi(db_path):
         m.passo()
         try:
             for messaggio in sorveglianza.controlla(m, time.time()):
-                LOG.info("sorveglianza · %s", messaggio.splitlines()[0])
+                testo, png = messaggio if isinstance(messaggio, tuple) else (messaggio, None)
+                LOG.info("sorveglianza · %s", testo.splitlines()[0])
                 if comandi:
-                    comandi.rispondi(messaggio)
+                    comandi.rispondi(testo)
+                    if png:
+                        comandi.foto(png, "Portafogli virtuali: saldo netto cumulato del mese")
         except Exception:
             LOG.exception("sorveglianza")
         if comandi:

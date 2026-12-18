@@ -278,6 +278,8 @@ def consegna(db, osserva=None, prezzi_grafico=None):
             valido = valido and base and base[0]=="consegnato a Telegram"
         elif r["tipo"].startswith("AI notizia"):
             valido = r["manuale"] == "aperta"
+        elif r["tipo"].startswith("Portafoglio "):
+            valido = True
         else:
             valido = r["manuale"] == ("da valutare" if r["tipo"] == "ingresso" else "avviso uscita")
         db.execute("UPDATE telegram_coda SET stato=?,prossimo=?,info='' WHERE segnale_id=? AND tipo=?",

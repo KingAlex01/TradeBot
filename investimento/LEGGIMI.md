@@ -20,6 +20,7 @@ Il bot oggi gira su una VM **Google Cloud e2-micro** (regione us-central1, gratu
 | `/momentum on` / `off` | avvisi momentum attivi o solo registro |
 | `/limite 5` | massimo di avvisi al giorno (0 = tutti) |
 | `/riepilogo` | riepilogo della giornata |
+| `/portafoglio` | saldo dei portafogli virtuali |
 
 **Allarmi e report automatici.** Il servizio scrive in chat da solo quando:
 - per 10 minuti non arriva una scansione riuscita, oppure per 5 scansioni di fila almeno metà delle fonti è in errore. Arriva un solo messaggio per episodio, più uno quando tutto torna regolare;
@@ -183,14 +184,44 @@ Il **Registro** conserva i dati in `mercati.sqlite3`. La prova virtuale parte da
 
 **Importo e costi** imposta per i prossimi segnali il capitale ipotetico in euro e una stima del costo totale di andata e ritorno. La stima in euro usa il rendimento lordo simulato moltiplicato per il capitale, meno quel costo, a cambio costante e prima delle imposte. Senza una stima dei costi il campo resta vuoto. Il conteggio dei giorni include anche giornate con scansione parziale. Per valutare una seconda entrata considera anche giornate senza segnale, perdite, risultati incompleti e costi effettivi. La strategia non ha un rendimento storico verificato.
 
+### Portafogli virtuali
+
+Ogni segnale apre un'operazione finta da **1000 €** al prezzo d'ingresso della prova (chiusura del primo minuto dopo il segnale). La stessa operazione è gestita in parallelo da quattro regole d'uscita (`uscite.py`), così dopo qualche settimana si vede quale funziona meglio sugli stessi ingressi:
+
+- **A · +5% / −1%**: la regola attuale;
+- **B · +5% o inversione**: esce a +5% oppure quando il trend intraday si gira al ribasso (prezzo sotto il VWAP, media a 9 minuti sotto quella a 21, media a 21 in calo), non prima di 5 minuti dall'ingresso, con un limite di sicurezza a −2%;
+- **C · trailing**: limite iniziale −1,5%. Dopo +2% il limite sale al prezzo d'ingresso, poi segue il massimo a 1,5% di distanza. Nessun obiettivo fisso;
+- **D · volatilità**: obiettivo e limite a 2 e 1 volte la volatilità del titolo su 30 minuti.
+
+Tutte escono cinque minuti prima della fine della seduta. Il risultato è in euro **dopo i costi stimati**: 0,10% di spread per operazione completa più, per i titoli non in euro, 0,15% di cambio valuta per lato, a cambio costante durante la seduta.
+
+Le operazioni dei segnali avvisati formano il gruppo **avvisi**, che è il saldo che conta. Quelle dei segnali solo registrati (momentum, oltre il limite) formano il gruppo **registro**, che serve ad avere più dati.
+
+Cosa arriva su Telegram:
+- un messaggio per ogni chiusura del gruppo avvisi;
+- il saldo del giorno nel riepilogo serale;
+- `/portafoglio` mostra oggi, mese e totale;
+- **il primo del mese alle 9:00** arriva il report del mese precedente, con il grafico del saldo cumulato di ogni regola e il confronto con ingressi a caso negli stessi titoli e giorni.
+
+Lo stesso riepilogo è nella scheda **Statistiche**. Sono numeri simulati: il prezzo eseguibile su Trading 212 può essere diverso.
+
+### Perché i segnali sono pochi e universo dinamico
+
+Yahoo Finance fornisce i prezzi delle borse europee e asiatiche con circa **15 minuti di ritardo**. Il monitor scarta i dati in ritardo, quindi su quei titoli la regola delle notizie e il momentum non scattano mai dal vivo. Restano attivi i titoli USA, dalle 15:30 alle 22:00 ora italiana. Per i titoli europei servirebbe una fonte di prezzi in tempo reale, in genere a pagamento.
+
+Le altre cause sono tre: molte notizie (trimestrali, accordi) escono prima dell'apertura o dopo la chiusura, mentre la regola chiede la notizia in seduta; il filtro riconosce come evento solo una parte dei titoli; i titoli USA seguiti erano pochi.
+
+Per allargare il campo, il monitor aggiunge da solo alla scansione i **titoli USA citati in notizie di evento recenti** che non segue ancora: simboli forniti da Alpaca, «(NASDAQ: XYZ)», «$XYZ». Ogni titolo resta seguito per 3 ore, al massimo 20 alla volta. Un simbolo che Yahoo non riconosce viene escluso per il resto della giornata. Il log riporta «universo dinamico · aggiunti …».
+
 ### Rigioco delle notizie e regole di uscita
 
 `python rigioca.py` riprende ogni notizia salvata negli snapshot che ha la seduta completa in `barre_giorno`. La ripassa minuto per minuto con la stessa funzione del monitor, provando una griglia di soglie: rialzo minimo dallo 0,5% al 3%, volume da 1,2 a 3 volte. Per ogni combinazione mostra segnali, prove concluse, rendimento medio, quota di vincite e differenza dal controllo (ingressi ogni 5 minuti nella stessa seduta, lontani dalla notizia). Con `--uscite` confronta anche le regole di uscita; con `--db` legge un altro database, per esempio quello scaricato dal server con `scp`.
 
-Le regole di uscita confrontate (`uscite.py`) sono cinque, e la prova dal vivo usa sempre la prima:
+Le regole di uscita confrontate (`uscite.py`) sono sette: le quattro dei portafogli più due fisse e una a volatilità più ampia. La prova storica dei segnali usa sempre la prima:
 - **+5% / −1%** (attuale);
 - **+2% / −1%** e **+3% / −1,5%**;
-- **volatilità 2σ / 1σ** e **3σ / 1,5σ**: obiettivo e soglia in multipli della volatilità del titolo su 30 minuti, stimata dalle 14 barre prima dell'ingresso. Un titolo calmo ha soglie strette, uno nervoso larghe.
+- **volatilità 2σ / 1σ** e **3σ / 1,5σ**: obiettivo e soglia in multipli della volatilità del titolo su 30 minuti, stimata dalle 14 barre prima dell'ingresso. Un titolo calmo ha soglie strette, uno nervoso larghe;
+- **+5% o inversione** e **trailing**: le regole B e C dei portafogli virtuali.
 
 In tutti i casi si esce cinque minuti prima della fine della seduta. Anche `backtest.py` mostra ora le cinque uscite per la regola momentum. Al primo confronto (8 sedute fino al 18/12/2026, 69 prove) solo **+2% / −1%** risulta in pari con il controllo (+0,03 punti); le altre restano sotto. Su un campione così piccolo e con molte varianti provate non è una base sufficiente per cambiare la regola: un'uscita diversa va confermata dal vivo, settimane dopo.
 

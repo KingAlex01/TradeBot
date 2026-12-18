@@ -7,6 +7,7 @@ non invia ordini a nessun broker.
 """
 import logging
 import os
+import re
 import queue
 import sqlite3
 import threading
@@ -18,9 +19,10 @@ import trend
 from analisi_groq import Groq
 from avvisi_telegram import Riscontro, consegna, prepara as prepara_telegram
 from diario import Diario, REGOLA
-from mercati import (esamina, giornaliero, notizie_strumento, quotazioni_iex, raccogli, strumenti, universo,
-                     collega_originali)
+from mercati import (Strumento, collega_originali, esamina, evento_societario, giornaliero, notizie_strumento,
+                     quotazioni_iex, raccogli, radice_ticker, strumenti, universo)
 from momentum import REGOLA_MOMENTUM, esamina_momentum
+from portafogli import Portafogli
 from snapshot import aggiorna_barre
 from statistiche import aggiorna_controlli
 from verifica_scenari import verifica_scenari
@@ -34,6 +36,9 @@ BASE = Path(__file__).resolve().parent
 LOG = logging.getLogger("motore")
 INTERVALLO_SCANSIONE = 60
 INTERVALLO_UNIVERSO = 900
+DURATA_DINAMICI = 3*3600     # un titolo citato in una notizia di evento resta seguito per 3 ore
+MASSIMO_DINAMICI = 20
+FINESTRA_DINAMICI = 5400     # notizie degli ultimi 90 minuti, come la regola
 
 
 def percorso_db():
@@ -60,9 +65,11 @@ class Motore:
         db.execute("CREATE TABLE IF NOT EXISTS copertura(giorno TEXT PRIMARY KEY, prima REAL, ultima REAL, cicli INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS giorni_regola (giorno TEXT, regola TEXT, PRIMARY KEY(giorno, regola))")
         self.groq = Groq(root, db)
+        self.portafogli = Portafogli(db)
         self.invia_telegram = invia_telegram
         self.versione = 0
         self.notizie, self.letture = [], {}
+        self.dinamici, self.esclusi = {}, {}
         self.avvisa = avvisa or (lambda testo: LOG.info("avviso · %s", testo))
         self.prezzi, self.news_rss, self.news_live = {}, [], {}
         self.coda, self.coda_iex = queue.Queue(), queue.Queue()
@@ -138,6 +145,7 @@ class Motore:
             self.aggiorna_iex(adesso)
             for messaggio in self.diario.aggiorna(self.prezzi, adesso, self.denaro):
                 self.avvisa(messaggio)
+            self.aggiorna_portafogli(adesso)
             if self.invia_telegram:
                 self.spedisci_telegram()
             self.groq.aggiorna(self.quotazione_ai)
@@ -155,17 +163,20 @@ class Motore:
             WHERE v.esito IS NULL
             UNION SELECT simbolo FROM barre_giorno WHERE chiuso=0 AND fine>?""", (adesso-900,))]
         rinnova = adesso-self.ultimo_elenco >= INTERVALLO_UNIVERSO
-        threading.Thread(target=self.leggi, args=(pos, rinnova), daemon=True).start()
+        attivi = sorted(s for s, scadenza in self.dinamici.items() if scadenza > adesso)
+        threading.Thread(target=self.leggi, args=(pos, rinnova, attivi), daemon=True).start()
         self.occupa = True
         self.scadenza = adesso+INTERVALLO_SCANSIONE
         if rinnova:
             self.ultimo_elenco = adesso
 
-    def leggi(self, posizioni, aggiorna_elenco):
+    def leggi(self, posizioni, aggiorna_elenco, dinamici=()):
         try:
             elenco, errori, letture = self.lista, {}, {}
             if aggiorna_elenco:
                 elenco, errori, letture = universo(self.base, posizioni)
+            presenti = {s.simbolo for s in elenco}
+            elenco = list(elenco) + [Strumento(t, t, "azione", "") for t in dinamici if t not in presenti]
             prezzi, news, problemi, ok = raccogli(elenco)
             self.coda.put((elenco, (prezzi, news, problemi | errori, ok | letture)))
         except Exception as e:
@@ -187,6 +198,7 @@ class Motore:
         if self.live:
             self.live.simboli = frozenset(s.simbolo for s in self.lista)
         notizie = self.aggiorna_notizie(adesso)
+        self.aggiorna_dinamici(notizie, errori, adesso)
         candidati, scartati = esamina(self.lista, self.prezzi, notizie, adesso)
         freschi = any(s.tipo == "azione" and s.simbolo in self.prezzi and self.prezzi[s.simbolo].fresco(adesso)
                       for s in self.lista)
@@ -215,6 +227,32 @@ class Motore:
         self.groq.notizie_posizione(self.lista, notizie, self.prezzi, adesso)
         self.notizie = notizie
         return notizie
+
+    def aggiorna_dinamici(self, notizie, errori, adesso):
+        """Aggiunge alla scansione successiva i titoli USA citati in notizie di evento recenti
+        (simboli Alpaca, «(NASDAQ: XYZ)», «$XYZ») che non sono gia' seguiti. Un simbolo che
+        Yahoo non riconosce viene escluso per il resto della giornata."""
+        giorno = datetime.fromtimestamp(adesso).date()
+        for simbolo in list(self.dinamici):
+            if simbolo in errori:
+                self.dinamici.pop(simbolo)
+                self.esclusi[simbolo] = giorno
+            elif self.dinamici[simbolo] <= adesso:
+                self.dinamici.pop(simbolo)
+        seguiti = {radice_ticker(s.simbolo) for s in self.lista if s.tipo == "azione"}
+        nuovi = []
+        for n in notizie:
+            if adesso-n.quando > FINESTRA_DINAMICI or not n.ticker or not evento_societario(n.titolo):
+                continue
+            for t in n.ticker:
+                if (len(self.dinamici) >= MASSIMO_DINAMICI or not re.fullmatch(r"[A-Z]{1,5}", t)
+                        or t in seguiti or t in self.dinamici or self.esclusi.get(t) == giorno):
+                    continue
+                self.dinamici[t] = adesso+DURATA_DINAMICI
+                nuovi.append(t)
+        if nuovi:
+            LOG.info("universo dinamico · aggiunti %s", ", ".join(nuovi))
+        return nuovi
 
     # ------------------------------------------------------------ regole
 
@@ -369,6 +407,22 @@ class Motore:
             tick = self.ultimi_tick.get(simbolo)
             fonte = "Yahoo · scambio" if tick and tick.tempo == ts else "Yahoo · chiusura minuto"
             return Riscontro(fonte, ts, ultimo=prezzo)
+
+    def aggiorna_portafogli(self, adesso):
+        """Apre e chiude le operazioni virtuali; ogni chiusura avvisata va in coda Telegram."""
+        try:
+            self.portafogli.apri(adesso)
+            chiusure = self.portafogli.aggiorna(self.prezzi, adesso)
+            if chiusure:
+                with self.diario.db:
+                    for segnale_id, operazione, testo in chiusure:
+                        LOG.info("portafoglio · %s", testo)
+                        self.diario.db.execute("""INSERT OR IGNORE INTO telegram_coda
+                            (segnale_id,tipo,creato,scade,messaggio) SELECT ?,?,?,?,?
+                            WHERE EXISTS(SELECT 1 FROM telegram_chat)""",
+                            (segnale_id, f"Portafoglio {operazione}", adesso, adesso+6*3600, testo))
+        except Exception:
+            LOG.exception("portafogli virtuali")
 
     # ------------------------------------------------------------ Telegram
 
