@@ -41,7 +41,14 @@ def percorso_db():
 
 
 class Motore:
-    def __init__(self, db_path=None, elenco=None, avvisa=None, diretta=True):
+    """Ciclo condiviso da servizio.py (server) e monitor.pyw (finestra sul PC).
+
+    root: finestra Tk per i pannelli di Groq, None senza interfaccia.
+    invia_telegram: False quando la finestra gestisce gia' la coda Telegram con il suo pannello.
+    versione: cresce a ogni scansione elaborata o rivalutazione da notizie in diretta, cosi'
+    l'interfaccia sa quando ridisegnare le tabelle."""
+
+    def __init__(self, db_path=None, elenco=None, avvisa=None, diretta=True, root=None, invia_telegram=True):
         self.db_path = Path(db_path or percorso_db())
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.base = strumenti(elenco or BASE/"strumenti.csv")
@@ -52,7 +59,10 @@ class Motore:
         db.execute("CREATE TABLE IF NOT EXISTS parametri(id INTEGER PRIMARY KEY, capitale REAL, costi REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS copertura(giorno TEXT PRIMARY KEY, prima REAL, ultima REAL, cicli INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS giorni_regola (giorno TEXT, regola TEXT, PRIMARY KEY(giorno, regola))")
-        self.groq = Groq(None, db)
+        self.groq = Groq(root, db)
+        self.invia_telegram = invia_telegram
+        self.versione = 0
+        self.notizie, self.letture = [], {}
         self.avvisa = avvisa or (lambda testo: LOG.info("avviso · %s", testo))
         self.prezzi, self.news_rss, self.news_live = {}, [], {}
         self.coda, self.coda_iex = queue.Queue(), queue.Queue()
@@ -69,11 +79,25 @@ class Motore:
         self.invio = None
         self.live, self.ultimi_tick = None, {}
         self.stati_live = {"Prezzi": "non avviato", "Notizie": "RSS circa 1 min"}
-        if diretta and Diretta:
+        if diretta:
+            self.avvia_diretta()
+
+    def avvia_diretta(self):
+        """(Ri)avvia i flussi in diretta: prezzi Yahoo e, con le chiavi Alpaca, notizie Alpaca."""
+        if self.live:
+            self.live.ferma.set()
+        self.live = None
+        self.ultimi_tick.clear()
+        self.stati_live = {"Prezzi": "connessione…", "Notizie": "RSS circa 1 min"}
+        if Diretta:
             self.live = Diretta([s.simbolo for s in self.lista], self.key, self.secret)
-            self.stati_live["Prezzi"] = "connessione…"
-        elif diretta:
+        else:
             self.stati_live["Prezzi"] = "WebSocket indisponibile: mancano websockets o protobuf"
+
+    def imposta_alpaca(self, key, secret):
+        self.key, self.secret = key.strip(), secret.strip()
+        self.iex_stato = "Chiavi inserite · verifica alla prossima lettura"
+        self.avvia_diretta()
 
     # ------------------------------------------------------------ parametri e stato
 
@@ -114,7 +138,8 @@ class Motore:
             self.aggiorna_iex(adesso)
             for messaggio in self.diario.aggiorna(self.prezzi, adesso, self.denaro):
                 self.avvisa(messaggio)
-            self.spedisci_telegram()
+            if self.invia_telegram:
+                self.spedisci_telegram()
             self.groq.aggiorna(self.quotazione_ai)
             if adesso >= self.scadenza:
                 self.avvia_scansione(adesso)
@@ -158,7 +183,7 @@ class Motore:
 
     def elabora(self, dati, adesso):
         self.prezzi, self.news_rss, errori, letture = dati
-        self.errori_fonti = errori
+        self.errori_fonti, self.letture = errori, letture
         if self.live:
             self.live.simboli = frozenset(s.simbolo for s in self.lista)
         notizie = self.aggiorna_notizie(adesso)
@@ -178,6 +203,7 @@ class Motore:
         nuovi_momentum = self.valuta_momentum(notizie, adesso)
         self.misure(adesso)
         self.ultima_scansione = adesso
+        self.versione += 1
         self.ultimo_stato = (f"{len(self.prezzi)}/{len(self.lista)} strumenti · {len(notizie)} titoli · "
                              f"{len(candidati)} candidati · {len(errori)} fonti in errore")
         LOG.info("scansione · %s", self.ultimo_stato)
@@ -187,6 +213,7 @@ class Motore:
         self.news_live = {u: n for u, n in self.news_live.items() if n.quando >= adesso-86400}
         notizie = collega_originali([*self.news_rss, *self.news_live.values()])
         self.groq.notizie_posizione(self.lista, notizie, self.prezzi, adesso)
+        self.notizie = notizie
         return notizie
 
     # ------------------------------------------------------------ regole
@@ -275,6 +302,7 @@ class Motore:
             notizie = self.aggiorna_notizie(adesso)
             candidati, scartati = esamina(self.lista, self.prezzi, notizie, adesso)
             self.valuta_ingresso(candidati, adesso, scartati)
+            self.versione += 1
 
     def aggiorna_iex(self, adesso):
         try:

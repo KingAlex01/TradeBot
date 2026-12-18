@@ -303,7 +303,7 @@ def notizie(nome, url):
 
 def categoria(t):
     for nome, parole in [
-        ("Rischio", r"lawsuit|investigat\w*|recall|downgrade\w*|cut[s]? guidance|bankrupt\w*|fraud|profit warning|dilution|offering of shares"),
+        ("Rischio", r"lawsuit|investigat\w*|recall|downgrade\w*|cut[s]? guidance|bankrupt\w*|fraud|profit warning|dilution|offering of shares|delisting|impairment|non-reliance|restatement"),
         ("Risultati", r"earnings|profit[s]?|revenue|guidance|quarterly results|trimestrale"),
         ("Accordi", r"contract|deal|agreement|acqui\w*|merger|partnership|contratto"),
         ("Prodotti e autorizzazioni", r"approval|launch\w*|approvazione|clearance"),
@@ -432,6 +432,9 @@ def raccogli(lista):
     with ThreadPoolExecutor(max_workers=5) as pool:
         lavori = {pool.submit(notizie, nome, url): ("news", nome) for nome, url in fonti.items()}
         lavori.update({pool.submit(quotazioni, s.simbolo): ("prezzo", s.simbolo) for s in lista})
+        from sec import attivo as sec_attiva, notizie_sec
+        if sec_attiva():
+            lavori[pool.submit(notizie_sec)] = ("news", "SEC 8-K")
         lavori.update({pool.submit(storico_giornaliero, s): ("giornaliero", s)
                        for s in giornalieri_da_leggere(azioni, time.time())})
         for futuro in as_completed(lavori):
@@ -478,9 +481,11 @@ def valuta(lista, prezzi, articoli, ora):
     return esamina(lista, prezzi, articoli, ora)[0]
 
 
-def esamina(lista, prezzi, articoli, ora):
+def esamina(lista, prezzi, articoli, ora, soglia_movimento=None, soglia_volume=None):
     """Ritorna (segnali, scartati). Gli scartati hanno nominato lo strumento con un evento
     societario e dati sufficienti, ma non hanno superato le soglie di prezzo o volume."""
+    soglia_movimento = SOGLIA_MOVIMENTO if soglia_movimento is None else soglia_movimento
+    soglia_volume = SOGLIA_VOLUME if soglia_volume is None else soglia_volume
     segnali, scartati = [], []
     for s in lista:
         p = prezzi.get(s.simbolo)
@@ -503,8 +508,8 @@ def esamina(lista, prezzi, articoli, ora):
             prezzo = dopo[-1][1]
             movimento = prezzo/prima[-1][1]-1
             rapporto = (dopo[-1][2]+dopo[-2][2])/(2*vol) if vol else 0
-            basso_movimento = movimento < SOGLIA_MOVIMENTO
-            basso_volume = rapporto < SOGLIA_VOLUME
+            basso_movimento = movimento < soglia_movimento
+            basso_volume = rapporto < soglia_volume
             if not basso_movimento and not basso_volume:
                 segnali.append((rapporto, movimento, s.simbolo, n))
             else:

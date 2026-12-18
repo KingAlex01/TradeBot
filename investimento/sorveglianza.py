@@ -1,0 +1,115 @@
+"""Allarmi di salute e messaggi programmati del servizio sul server.
+
+- Allarme se per 10 minuti non arriva una scansione riuscita, oppure se per 5 scansioni di fila
+  almeno meta' delle fonti risponde con un errore. Un solo messaggio per episodio, piu' uno
+  quando tutto torna regolare.
+- Riepilogo serale nei giorni feriali alle 22:30 (dopo la chiusura USA).
+- Report settimanale delle statistiche il sabato alle 10:00.
+
+Gli invii programmati sono annotati nel database, cosi' un riavvio non li ripete.
+"""
+from datetime import datetime, time as orario_giorno
+
+from momentum import REGOLA_MOMENTUM
+from statistiche import report
+
+MINUTI_SENZA_SCANSIONE = 10
+SCANSIONI_FONTI = 5
+QUOTA_FONTI = 0.5
+SERALE = orario_giorno(22, 30)
+SETTIMANALE = (5, orario_giorno(10, 0))   # sabato
+
+
+def prepara(db):
+    with db:
+        db.execute("""CREATE TABLE IF NOT EXISTS servizio_invii(
+            tipo TEXT, chiave TEXT, inviato REAL, PRIMARY KEY(tipo, chiave))""")
+
+
+def quota_errori(errori, letture):
+    totale = len(set(errori) | set(letture))
+    return len(errori)/totale if totale else 0.0
+
+
+def riepilogo_giorno(db, giorno, scansioni=None):
+    """Testo del riepilogo di una giornata (data ISO locale)."""
+    righe = [f"Riepilogo del {datetime.fromisoformat(giorno).strftime('%d/%m/%Y')}"]
+    if scansioni is not None:
+        righe.append(f"Scansioni riuscite oggi (dall'ultimo avvio): {scansioni}")
+    for regola, nome in ((None, "Notizie"), (REGOLA_MOMENTUM, "Momentum")):
+        filtro = "regola=?" if regola else "regola<>?"
+        r = db.execute(f"""SELECT COUNT(*), COALESCE(SUM(avvisato),0) FROM segnali
+            WHERE giorno=? AND {filtro}""", (giorno, REGOLA_MOMENTUM)).fetchone()
+        righe.append(f"{nome}: {r[0]} segnali ({r[1]} avvisati)")
+    concluse = db.execute("""SELECT simbolo, prova, uscita/entrata-1 AS lordo FROM segnali
+        WHERE giorno=? AND entrata>0 AND uscita>0 ORDER BY segnale""", (giorno,)).fetchall()
+    if concluse:
+        righe.append("Prove concluse: " + " · ".join(f'{c["simbolo"]} {c["lordo"]:+.2%} ({c["prova"]})'
+                                                     for c in concluse))
+    else:
+        righe.append("Nessuna prova conclusa oggi.")
+    scartati = db.execute("SELECT COUNT(*) FROM snapshot_candidati WHERE giorno=? AND esito='scartato'",
+                          (giorno,)).fetchone()[0]
+    righe.append(f"Notizie su titoli seguiti scartate per prezzo o volume: {scartati}")
+    aperta = db.execute("SELECT simbolo,acquisto,valuta FROM segnali WHERE manuale IN ('aperta','avviso uscita')").fetchone()
+    if aperta:
+        righe.append(f'Posizione registrata ancora aperta: {aperta["simbolo"]} a {aperta["acquisto"]:.4f} {aperta["valuta"]}')
+    return "\n".join(righe)
+
+
+class Sorveglianza:
+    def __init__(self, db, avvio):
+        self.db = db
+        self.avvio = avvio
+        self.versione_vista = None
+        self.fonti_in_errore = 0
+        self.allarmi = set()
+        self.scansioni = {}
+        prepara(db)
+
+    def gia_inviato(self, tipo, chiave):
+        return bool(self.db.execute("SELECT 1 FROM servizio_invii WHERE tipo=? AND chiave=?", (tipo, chiave)).fetchone())
+
+    def segna(self, tipo, chiave, ora):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO servizio_invii VALUES(?,?,?)", (tipo, chiave, ora))
+
+    def controlla(self, m, ora):
+        """Messaggi da inviare ora, in base allo stato del motore m."""
+        messaggi = []
+        adesso = datetime.fromtimestamp(ora)
+        giorno = adesso.date().isoformat()
+        if m.versione != self.versione_vista:
+            self.versione_vista = m.versione
+            if m.ultima_scansione:
+                self.scansioni[giorno] = self.scansioni.get(giorno, 0)+1
+                quota = quota_errori(m.errori_fonti, m.letture)
+                self.fonti_in_errore = self.fonti_in_errore+1 if quota >= QUOTA_FONTI else 0
+        riferimento = m.ultima_scansione or self.avvio
+        ferme = ora-riferimento >= MINUTI_SENZA_SCANSIONE*60
+        messaggi += self._allarme("scansioni", ferme,
+            f"⚠️ Nessuna scansione riuscita da {int((ora-riferimento)//60)} minuti. Ultimo stato: {m.ultimo_stato}",
+            "✅ Le scansioni sono ripartite.")
+        fonti = self.fonti_in_errore >= SCANSIONI_FONTI
+        elenco = ", ".join(sorted(m.errori_fonti)[:10])
+        messaggi += self._allarme("fonti", fonti,
+            f"⚠️ Da {self.fonti_in_errore} scansioni almeno metà delle fonti è in errore: {elenco}",
+            "✅ Le fonti rispondono di nuovo.")
+        if adesso.weekday() < 5 and adesso.time() >= SERALE and not self.gia_inviato("serale", giorno):
+            self.segna("serale", giorno, ora)
+            messaggi.append(riepilogo_giorno(self.db, giorno, self.scansioni.get(giorno, 0)))
+        settimana = f"{adesso.isocalendar().year}-W{adesso.isocalendar().week:02d}"
+        giorno_sett, ora_sett = SETTIMANALE
+        if adesso.weekday() == giorno_sett and adesso.time() >= ora_sett and not self.gia_inviato("settimanale", settimana):
+            self.segna("settimanale", settimana, ora)
+            messaggi.append("Report settimanale\n\n" + report(self.db))
+        return messaggi
+
+    def _allarme(self, nome, attivo, testo, rientro):
+        if attivo and nome not in self.allarmi:
+            self.allarmi.add(nome)
+            return [testo]
+        if not attivo and nome in self.allarmi:
+            self.allarmi.discard(nome)
+            return [rientro]
+        return []

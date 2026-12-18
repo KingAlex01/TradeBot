@@ -7,7 +7,7 @@ Uso:
   python servizio.py --scansione   esegue una sola scansione e ne stampa il riepilogo
 
 Variabili d'ambiente: TELEGRAM_TOKEN (obbligatoria per gli avvisi), GROQ_API_KEY, APCA_API_KEY_ID,
-APCA_API_SECRET_KEY (facoltative), TRADEBOT_DB (percorso del database), TRADEBOT_LOG (file di log).
+APCA_API_SECRET_KEY, SEC_USER_AGENT (facoltative), TRADEBOT_DB (percorso del database), TRADEBOT_LOG (file di log).
 I comandi arrivano solo dalla chat associata. Il servizio non invia ordini: acquisti e vendite
 si fanno sul broker e si registrano qui con /compra e /vendi.
 """
@@ -28,6 +28,7 @@ from avvisi_telegram import ErroreTelegram, api, associa, orario
 from momentum import REGOLA_MOMENTUM
 from motore import BASE, Motore, percorso_db
 from segnali import numero
+from sorveglianza import Sorveglianza, riepilogo_giorno
 from statistiche import report
 
 LOG = logging.getLogger("servizio")
@@ -41,6 +42,7 @@ AIUTO = """Comandi disponibili
 /ignora [numero] · ignora un segnale da valutare
 /trend SIMBOLO · lettura del trend di uno strumento
 /statistiche · riepilogo delle prove
+/riepilogo · riepilogo di oggi (arriva anche da solo alle 22:30 nei giorni feriali)
 /momentum on|off · avvisi della regola momentum o solo registro
 /limite N · massimo di avvisi al giorno (0 = tutti)
 I prezzi accettano la virgola. Il bot non invia ordini al broker."""
@@ -118,6 +120,8 @@ def esegui_comando(m, testo, adesso=None):
             return testo_segnali(m, adesso)
         if comando == "/statistiche":
             return report(db)
+        if comando == "/riepilogo":
+            return riepilogo_giorno(db, datetime.fromtimestamp(adesso).date().isoformat())
         if comando == "/trend":
             if not argomenti:
                 return "Scrivi il simbolo, per esempio /trend NVDA"
@@ -269,7 +273,26 @@ def controlla(db_path):
     chat = m.diario.db.execute("SELECT nome,chat FROM telegram_chat").fetchone()
     print("Chat associata: " + (f"@{chat[0]}" if chat else "nessuna (usa --collega)"))
     print("Groq: " + ("chiave impostata" if os.environ.get("GROQ_API_KEY") else "non impostato (facoltativo)"))
-    print("Alpaca: " + ("chiavi impostate" if os.environ.get("APCA_API_KEY_ID") else "non impostato (facoltativo)"))
+    chiave, segreto = os.environ.get("APCA_API_KEY_ID", "").strip(), os.environ.get("APCA_API_SECRET_KEY", "").strip()
+    if chiave and segreto:
+        from mercati import quotazioni_iex
+        try:
+            quotazioni_iex(["AAPL"], chiave, segreto)
+            print("Alpaca: ok · chiavi accettate (prezzi IEX; le notizie in diretta partono con il servizio)")
+        except Exception as e:
+            esito = 1
+            print(f"Alpaca: ERRORE · {str(e)[:120]}")
+    else:
+        print("Alpaca: non impostato (facoltativo: notizie in tempo reale e prezzi IEX)")
+    import sec
+    if sec.attivo():
+        try:
+            print(f"SEC 8-K: ok · {len(sec.notizie_sec())} depositi recenti")
+        except Exception as e:
+            esito = 1
+            print(f"SEC 8-K: ERRORE · {e}")
+    else:
+        print("SEC 8-K: SEC_USER_AGENT non impostata (facoltativo)")
     try:
         import websockets, google.protobuf  # noqa: F401
         print("Flusso prezzi: librerie presenti")
@@ -297,8 +320,16 @@ def servi(db_path):
     else:
         LOG.warning("Telegram non configurato: imposta TELEGRAM_TOKEN ed esegui --collega")
     LOG.info("servizio avviato · database %s", db_path)
+    sorveglianza = Sorveglianza(m.diario.db, time.time())
     while not fermo.is_set():
         m.passo()
+        try:
+            for messaggio in sorveglianza.controlla(m, time.time()):
+                LOG.info("sorveglianza · %s", messaggio.splitlines()[0])
+                if comandi:
+                    comandi.rispondi(messaggio)
+        except Exception:
+            LOG.exception("sorveglianza")
         if comandi:
             while True:
                 try:

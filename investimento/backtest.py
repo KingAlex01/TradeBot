@@ -26,7 +26,8 @@ from urllib.parse import quote
 import trend
 from mercati import Prezzi, positivo, scarica, storico_giornaliero, strumenti
 from momentum import cerca
-from statistiche import controllo_sessione, ic_media, simula_uscita, wilson
+from statistiche import ic_media, wilson
+import uscite
 
 BASE = Path(__file__).resolve().parent
 # Yahoo salta a volte un minuto anche sui titoli liquidi. Il backtest tollera lacune fino a
@@ -101,9 +102,12 @@ def rigioca(simbolo, seduta, g, indici):
         r = cerca(simbolo, p, ora, volume)
         if not r:
             continue
-        lordo = simula_uscita(barre, i+1, seduta.fine, LACUNA) if i+1 < len(barre) else None
-        controllo = controllo_sessione(barre, seduta.inizio, seduta.fine, r.quando-900, r.quando+900,
-                                       lacuna=LACUNA)
+        per_uscita = {}
+        for u in uscite.USCITE:
+            esito = uscite.simula(barre, i+1, seduta.fine, u, LACUNA) if i+1 < len(barre) else None
+            ctrl = uscite.controllo(barre, seduta.inizio, seduta.fine, r.quando-900, r.quando+900, u, lacuna=LACUNA)
+            per_uscita[u.nome] = (esito[0] if esito else None, statistics.fmean(ctrl) if ctrl else None)
+        lordo, controllo = per_uscita[uscite.ATTUALE.nome]
         prezzi = {simbolo: p}
         for nome, elenco in indici.items():
             x = taglia(elenco, ora)
@@ -112,8 +116,7 @@ def rigioca(simbolo, seduta, g, indici):
         c = trend.contesto(simbolo, prezzi, ora, g)
         return dict(simbolo=simbolo, giorno=time.strftime("%Y-%m-%d", time.localtime(seduta.inizio)),
                     ora=time.strftime("%H:%M", time.localtime(r.quando)), schema=r.schema,
-                    descrizione=r.descrizione, lordo=lordo,
-                    controllo=statistics.fmean(controllo) if controllo else None,
+                    descrizione=r.descrizione, lordo=lordo, controllo=controllo, uscite=per_uscita,
                     allineamento=c["allineamento"] if c else None, punteggio=c["punteggio"] if c else None)
     return None
 
@@ -152,6 +155,10 @@ def report(risultati, esaminate, errori):
             gruppi[r[chiave] or "n.d."].append(r)
         for nome, rr in sorted(gruppi.items()):
             t.append("  " + riga(nome, [r["lordo"] for r in rr], coppie(rr)))
+    t.append("\nPER REGOLA DI USCITA (stessi ingressi, controllo con la stessa uscita)")
+    for u in uscite.USCITE:
+        valori = [r["uscite"][u.nome] for r in risultati if r["uscite"][u.nome][0] is not None]
+        t.append("  " + riga(u.nome, [v[0] for v in valori], [v for v in valori if v[1] is not None]))
     if errori:
         t.append("\nNon letti: " + ", ".join(f"{s} ({e})" for s, e in sorted(errori.items())))
     t.append("\nCampione piccolo: un intervallo che comprende lo zero non mostra un vantaggio misurabile.")

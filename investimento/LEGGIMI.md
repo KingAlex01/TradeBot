@@ -2,7 +2,9 @@
 
 Fai doppio clic su **Avvia bot.cmd**. Il monitor richiede Internet e Python 3.11 o successivo con Tkinter. Alla prima scansione carica notizie e prezzi senza registrazione. Mostra ora locale, ultima barra e problemi di connessione. Per ricevere avvisi tieni aperta la finestra e il PC acceso. Trading 212 resta il luogo dove verifichi disponibilità dello strumento, quotazione, liquidità e decidi se operare.
 
-## Sempre acceso su Oracle Cloud (senza PC)
+## Sempre acceso su un server (senza PC)
+
+Il bot oggi gira su una VM **Google Cloud e2-micro** (regione us-central1, gratuita nella fascia Always Free). I passi qui sotto descrivono Oracle Cloud, ma `installa.sh` funziona su qualsiasi Ubuntu 24.04: con Google si crea la VM e2-micro con Ubuntu 24.04 e disco permanente standard da 30 GB, si aggiunge la chiave SSH nelle impostazioni di sicurezza e si prosegue dal passo 2. Sulle macchine con meno di 2 GB di RAM lo script aggiunge uno swap da 2 GB. La prova gratuita di Google dura 90 giorni: prima della scadenza va attivato l'account completo, altrimenti la VM si ferma.
 
 `servizio.py` esegue lo stesso ciclo del monitor senza finestra: scansioni ogni minuto, regola delle notizie, regola momentum, prove simulate, verifiche, prezzi in diretta, Groq e avvisi Telegram. Al posto dei pulsanti si usano i comandi nella chat del bot:
 
@@ -17,6 +19,22 @@ Fai doppio clic su **Avvia bot.cmd**. Il monitor richiede Internet e Python 3.11
 | `/statistiche` | riepilogo delle prove |
 | `/momentum on` / `off` | avvisi momentum attivi o solo registro |
 | `/limite 5` | massimo di avvisi al giorno (0 = tutti) |
+| `/riepilogo` | riepilogo della giornata |
+
+**Allarmi e report automatici.** Il servizio scrive in chat da solo quando:
+- per 10 minuti non arriva una scansione riuscita, oppure per 5 scansioni di fila almeno metà delle fonti è in errore. Arriva un solo messaggio per episodio, più uno quando tutto torna regolare;
+- sono le 22:30 di un giorno feriale: riepilogo della giornata con segnali per regola, prove concluse, notizie scartate e posizione aperta;
+- è sabato alle 10:00: report settimanale con le statistiche complete.
+
+Gli invii programmati sono annotati nel database, così un riavvio non li ripete. Il ciclo di scansione è uno solo (`motore.py`) e lo usano sia il servizio sia la finestra del PC, quindi una modifica alle regole vale per entrambi.
+
+**Notizie Alpaca in tempo reale.** Con le chiavi di un conto **Alpaca Paper** (gratuito) il bot riceve le notizie appena pubblicate, invece di leggere i feed RSS circa ogni minuto, e i prezzi denaro e lettera IEX per le posizioni USA. Il conto Paper non usa denaro vero e il bot non invia ordini. Per attivarle:
+1. registrati su [alpaca.markets](https://alpaca.markets) e apri la dashboard del conto **Paper Trading**;
+2. nella sezione **API Keys** genera una chiave e copia **Key ID** e **Secret Key** (il segreto si vede una sola volta);
+3. sul server incollale in `~/tradebot-dati/tradebot.env` nelle righe `APCA_API_KEY_ID=` e `APCA_API_SECRET_KEY=`;
+4. riavvia con `sudo systemctl restart tradebot`. `servizio.py --controlla` verifica che le chiavi siano accettate.
+
+**Depositi SEC 8-K.** Le società USA depositano i fatti rilevanti (risultati, contratti, acquisizioni, dimissioni, fallimenti) con il modulo 8-K, spesso prima che le agenzie li riprendano. La SEC chiede ai programmi automatici un identificativo con nome e indirizzo di contatto e rifiuta gli altri. Per questo la fonte resta spenta finché non imposti `SEC_USER_AGENT` in `tradebot.env`, ad esempio `SEC_USER_AGENT=TradeBot nome@esempio.it`. Ogni deposito diventa un titolo in inglese costruito dagli Item dichiarati, così valgono le stesse regole: Item 2.02 vale come risultati, 1.01 e 2.01 come accordi; bankruptcy, delisting, impairment, non-reliance e dilution valgono come rischio. Il ticker arriva dalla tabella ufficiale CIK → ticker della SEC, letta una volta al giorno.
 
 Il servizio accetta comandi solo dalla chat associata e non invia ordini al broker. Le chiavi arrivano da variabili d'ambiente (`TELEGRAM_TOKEN`, facoltative `GROQ_API_KEY`, `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`) e non vengono salvate nel database. Il database del server è separato da quello del PC.
 
@@ -164,6 +182,17 @@ La colonna **Regola** identifica i segnali prodotti dal filtro iniziale e quelli
 Il **Registro** conserva i dati in `mercati.sqlite3`. La prova virtuale parte dalla prima chiusura osservata di un minuto iniziato dopo l'avviso e usa gli aggiornamenti successivi per soglie e fine seduta. Registra le interruzioni prolungate come esiti incompleti. Il prezzo simulato è indicativo e i movimenti tra due osservazioni possono sfuggire. Il rendimento manuale usa i prezzi di acquisto e vendita dichiarati. Entrambe le percentuali sono lorde nella valuta del titolo.
 
 **Importo e costi** imposta per i prossimi segnali il capitale ipotetico in euro e una stima del costo totale di andata e ritorno. La stima in euro usa il rendimento lordo simulato moltiplicato per il capitale, meno quel costo, a cambio costante e prima delle imposte. Senza una stima dei costi il campo resta vuoto. Il conteggio dei giorni include anche giornate con scansione parziale. Per valutare una seconda entrata considera anche giornate senza segnale, perdite, risultati incompleti e costi effettivi. La strategia non ha un rendimento storico verificato.
+
+### Rigioco delle notizie e regole di uscita
+
+`python rigioca.py` riprende ogni notizia salvata negli snapshot che ha la seduta completa in `barre_giorno`. La ripassa minuto per minuto con la stessa funzione del monitor, provando una griglia di soglie: rialzo minimo dallo 0,5% al 3%, volume da 1,2 a 3 volte. Per ogni combinazione mostra segnali, prove concluse, rendimento medio, quota di vincite e differenza dal controllo (ingressi ogni 5 minuti nella stessa seduta, lontani dalla notizia). Con `--uscite` confronta anche le regole di uscita; con `--db` legge un altro database, per esempio quello scaricato dal server con `scp`.
+
+Le regole di uscita confrontate (`uscite.py`) sono cinque, e la prova dal vivo usa sempre la prima:
+- **+5% / −1%** (attuale);
+- **+2% / −1%** e **+3% / −1,5%**;
+- **volatilità 2σ / 1σ** e **3σ / 1,5σ**: obiettivo e soglia in multipli della volatilità del titolo su 30 minuti, stimata dalle 14 barre prima dell'ingresso. Un titolo calmo ha soglie strette, uno nervoso larghe.
+
+In tutti i casi si esce cinque minuti prima della fine della seduta. Anche `backtest.py` mostra ora le cinque uscite per la regola momentum. Al primo confronto (8 sedute fino al 18/12/2026, 69 prove) solo **+2% / −1%** risulta in pari con il controllo (+0,03 punti); le altre restano sotto. Su un campione così piccolo e con molte varianti provate non è una base sufficiente per cambiare la regola: un'uscita diversa va confermata dal vivo, settimane dopo.
 
 ### Scheda Statistiche, snapshot e slippage
 
