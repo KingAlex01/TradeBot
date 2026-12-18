@@ -16,7 +16,8 @@ class GroqTest(unittest.TestCase):
         self.addCleanup(db.close)
         prepara(db)
         db.execute("INSERT INTO telegram_chat VALUES(1,'test',123,X'01')")
-        with patch("analisi_groq.tk.StringVar"):
+        # Senza finestra Groq usa il proprio sostituto di StringVar: niente Tkinter nei test.
+        with patch.dict("os.environ", {"GROQ_API_KEY": ""}):
             self.ai = Groq(None,db)
         self.ts = int(time.time())
         self.n = Notizia("Test reports results","https://example.org/news",self.ts-200,"Test")
