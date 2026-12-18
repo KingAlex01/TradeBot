@@ -146,8 +146,8 @@ def aggiorna_controlli(db, adesso=None):
     """Calcola una sola volta il controllo dei segnali conclusi con la seduta salvata per intero."""
     righe = db.execute("""SELECT s.id,s.pubblicata,s.segnale,b.barre,b.inizio,b.fine FROM segnali s
         JOIN barre_giorno b ON b.giorno=s.giorno AND b.simbolo=s.simbolo AND b.fine=s.fine
-        WHERE s.regola IN (?,?) AND s.entrata IS NOT NULL AND s.uscita IS NOT NULL AND b.completa=1
-          AND s.id NOT IN (SELECT segnale_id FROM controllo_segnali)""", (REGOLA, REGOLA_MOMENTUM)).fetchall()
+        WHERE s.regola<>'Iniziale' AND s.entrata IS NOT NULL AND s.uscita IS NOT NULL AND b.completa=1
+          AND s.id NOT IN (SELECT segnale_id FROM controllo_segnali)""").fetchall()
     if not righe:
         return 0
     with db:
@@ -298,8 +298,10 @@ def per_allineamento(ops):
 
 def report(db):
     t = report_regola(db, REGOLA)
-    if _conteggio(db, "SELECT COUNT(*) FROM segnali WHERE regola=?", (REGOLA_MOMENTUM,)):
-        t += ["", "="*60, ""] + report_regola(db, REGOLA_MOMENTUM)
+    # Le altre regole compaiono appena hanno almeno un segnale.
+    for altra in ("Notizia prima dell'apertura", "Eventi riconosciuti da Groq", REGOLA_MOMENTUM):
+        if _conteggio(db, "SELECT COUNT(*) FROM segnali WHERE regola=?", (altra,)):
+            t += ["", "="*60, ""] + report_regola(db, altra)
     t += ["", "="*60, ""]
     from portafogli import Portafogli
     t += [Portafogli(db).testo(time.time()), "", "="*60, ""]

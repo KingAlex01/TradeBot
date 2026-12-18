@@ -481,7 +481,7 @@ def valuta(lista, prezzi, articoli, ora):
     return esamina(lista, prezzi, articoli, ora)[0]
 
 
-def esamina(lista, prezzi, articoli, ora, soglia_movimento=None, soglia_volume=None):
+def esamina(lista, prezzi, articoli, ora, soglia_movimento=None, soglia_volume=None, eventi_extra=frozenset()):
     """Ritorna (segnali, scartati). Gli scartati hanno nominato lo strumento con un evento
     societario e dati sufficienti, ma non hanno superato le soglie di prezzo o volume."""
     soglia_movimento = SOGLIA_MOVIMENTO if soglia_movimento is None else soglia_movimento
@@ -495,7 +495,8 @@ def esamina(lista, prezzi, articoli, ora, soglia_movimento=None, soglia_volume=N
         if any(categoria(n.titolo) == "Rischio" for n in pertinenti):
             continue
         for n in pertinenti:
-            if not evento_societario(n.titolo):
+            # eventi_extra: titoli (casefold) che il filtro non riconosce ma Groq ha classificato come evento.
+            if not evento_societario(n.titolo) and n.titolo.strip().casefold() not in eventi_extra:
                 continue
             prima = [b for b in p.barre if p.inizio <= b[0] and b[0]+60 <= n.quando]
             dopo = [b for b in p.barre if b[0] >= n.quando]

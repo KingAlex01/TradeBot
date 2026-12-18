@@ -21,11 +21,17 @@ Il bot oggi gira su una VM **Google Cloud e2-micro** (regione us-central1, gratu
 | `/limite 5` | massimo di avvisi al giorno (0 = tutti) |
 | `/riepilogo` | riepilogo della giornata |
 | `/portafoglio` | saldo dei portafogli virtuali |
+| `/grafico NVDA` | grafico della seduta con la linea dell'ultima notizia (durante la seduta) |
+| `/notizie NVDA` | ultimi titoli dello strumento, con tema e giudizio di Groq |
 
 **Allarmi e report automatici.** Il servizio scrive in chat da solo quando:
 - per 10 minuti non arriva una scansione riuscita, oppure per 5 scansioni di fila almeno metà delle fonti è in errore. Arriva un solo messaggio per episodio, più uno quando tutto torna regolare;
 - sono le 22:30 di un giorno feriale: riepilogo della giornata con segnali per regola, prove concluse, notizie scartate e posizione aperta;
-- è sabato alle 10:00: report settimanale con le statistiche complete.
+- è sabato alle 10:00: report settimanale con le statistiche complete;
+- è domenica alle 10:00: **backup del database** come file compresso nella chat (fino a 45 MB). Per ripristinarlo si decomprime e si sostituisce `tradebot-dati/mercati.sqlite3` a servizio fermo;
+- il flusso dei prezzi in diretta resta scollegato per 10 minuti con il mercato USA aperto, oppure (con le chiavi Alpaca) le notizie non sono in diretta da 10 minuti.
+
+Ogni cambio di stato dei flussi è scritto anche nel log («flusso Prezzi · …», «flusso Notizie · …»).
 
 Gli invii programmati sono annotati nel database, così un riavvio non li ripete. Il ciclo di scansione è uno solo (`motore.py`) e lo usano sia il servizio sia la finestra del PC, quindi una modifica alle regole vale per entrambi.
 
@@ -205,9 +211,32 @@ Cosa arriva su Telegram:
 
 Lo stesso riepilogo è nella scheda **Statistiche**. Sono numeri simulati: il prezzo eseguibile su Trading 212 può essere diverso.
 
+### Regola «Notizia prima dell'apertura»
+
+Molte notizie (trimestrali, accordi, autorizzazioni) escono prima dell'apertura o dopo la chiusura, e la regola delle notizie in seduta le ignora. Questa regola (`apertura.py`) le valuta all'apertura successiva. Servono:
+- un titolo di evento societario uscito nelle 18 ore prima dell'apertura, senza notizie di rischio nello stesso periodo;
+- un'apertura almeno il 2% sopra la chiusura precedente;
+- tra il 6° e il 60° minuto, una chiusura sopra il massimo dei primi 5 minuti;
+- un volume della seduta almeno doppio della media di 20 giorni per quell'ora.
+
+I segnali arrivano come avvisi, con il nome della regola nel messaggio, ed entrano nei portafogli virtuali. Le statistiche sono separate.
+
+### Classificazione delle notizie con Groq
+
+Con la chiave Groq, a ogni scansione i titoli nuovi che nominano un'azione seguita (fino a 15 per richiesta, una richiesta alla volta) vengono classificati da Groq (`classifica.py`): evento concreto o no, direzione per il titolo, rilevanza da 1 a 3, tipo di evento. Il giudizio resta nella tabella `groq_classifiche` e compare negli avvisi d'ingresso e in `/notizie`.
+
+Un titolo che il filtro a parole chiave non riconosce, ma che Groq giudica evento **positivo** con rilevanza almeno media, diventa candidato della regola **«Eventi riconosciuti da Groq»**. Valgono le stesse soglie di prezzo e volume della regola delle notizie, con statistiche separate.
+
+Dopo un errore o una quota esaurita la classificazione riprende dopo 10 minuti. Le risposte fuori schema vengono scartate, e i titoli arrivano al modello come dati da classificare, non come istruzioni.
+
 ### Perché i segnali sono pochi e universo dinamico
 
-Yahoo Finance fornisce i prezzi delle borse europee e asiatiche con circa **15 minuti di ritardo**. Il monitor scarta i dati in ritardo, quindi su quei titoli la regola delle notizie e il momentum non scattano mai dal vivo. Restano attivi i titoli USA, dalle 15:30 alle 22:00 ora italiana. Per i titoli europei servirebbe una fonte di prezzi in tempo reale, in genere a pagamento.
+Yahoo Finance fornisce i prezzi delle borse europee e asiatiche con circa **15 minuti di ritardo**. Il monitor scarta i dati in ritardo, quindi su quei titoli la regola delle notizie e il momentum non scattano mai dal vivo. Restano attivi i titoli USA, dalle 15:30 alle 22:00 ora italiana. Per i titoli europei serve una fonte di prezzi in tempo reale. Le opzioni trovate a dicembre 2026, da verificare prima di pagare:
+- **EODHD** «All-World Extended», circa 30 €/mese: WebSocket in tempo reale per Milano, Xetra, Parigi, Amsterdam e Londra, ma tramite Cboe Europe. Il prezzo è vicino a quello della borsa principale, il volume no, e non ci sono le aste. Le API REST per l'Europa restano in ritardo;
+- **Interactive Brokers**: dati europei aggregati gratuiti per i clienti non professionali, ma serve un conto con almeno 500 USD e il gateway di IBKR sempre acceso;
+- **Twelve Data**: da 99 $/mese più un'aggiunta per Cboe Europe.
+
+Finnhub, Alpha Vantage, FMP e Polygon non danno l'Europa in tempo reale, e Trading 212 non ha un'API per le quotazioni.
 
 Le altre cause sono tre: molte notizie (trimestrali, accordi) escono prima dell'apertura o dopo la chiusura, mentre la regola chiede la notizia in seduta; il filtro riconosce come evento solo una parte dei titoli; i titoli USA seguiti erano pochi.
 

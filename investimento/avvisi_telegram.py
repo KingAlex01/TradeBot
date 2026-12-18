@@ -26,14 +26,16 @@ class ErroreTelegram(Exception):
 def api(token, metodo, **campi):
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         raise ErroreTelegram("Formato del token non valido")
-    if metodo=="sendPhoto":
-        foto=campi.pop("photo")
+    if metodo in ("sendPhoto","sendDocument"):
+        campo,tipo_file=("photo","image/png") if metodo=="sendPhoto" else ("document","application/octet-stream")
+        foto=campi.pop(campo)
+        nome_file=campi.pop("filename","grafico.png" if metodo=="sendPhoto" else "file.bin")
         confine=secrets.token_hex(24)
         parti=[]
         for nome,valore in campi.items():
             dato=valore if isinstance(valore,str) else json.dumps(valore)
             parti.append(f'--{confine}\r\nContent-Disposition: form-data; name="{nome}"\r\n\r\n{dato}\r\n'.encode())
-        parti.extend([f'--{confine}\r\nContent-Disposition: form-data; name="photo"; filename="grafico.png"\r\nContent-Type: image/png\r\n\r\n'.encode(),
+        parti.extend([f'--{confine}\r\nContent-Disposition: form-data; name="{campo}"; filename="{nome_file}"\r\nContent-Type: {tipo_file}\r\n\r\n'.encode(),
                       foto,f'\r\n--{confine}--\r\n'.encode()])
         corpo=b"".join(parti)
         mime="multipart/form-data; boundary="+confine
@@ -42,7 +44,7 @@ def api(token, metodo, **campi):
         mime="application/json"
     req = Request(f"https://api.telegram.org/bot{token}/{metodo}",data=corpo,headers={"Content-Type":mime})
     try:
-        with urlopen(req, timeout=10) as risposta:
+        with urlopen(req, timeout=60 if metodo=="sendDocument" else 10) as risposta:
             doc = json.load(risposta)
     except HTTPError as e:
         if e.code == 429:
@@ -233,7 +235,9 @@ def testo(r,q=None):
                 + (lettura[:700]+'\n' if lettura else '') +
                 f'Valido fino alle {orario(r["scade"])} (ora del PC).\n{prezzo_avviso(r,q)}\n'
                 'Nessun titolo recente riconosciuto sulla società: controlla le notizie prima di decidere.')
-    return (f'Ingresso da valutare · {r["simbolo"]}\n{r["titolo"][:600]}\n'
+    regola = trend.colonna(r, "regola")
+    etichetta = f' · {regola}' if regola and regola not in ("Eventi annunciati", "Iniziale") else ""
+    return (f'Ingresso da valutare · {r["simbolo"]}{etichetta}\n{r["titolo"][:600]}\n'
             f'Pubblicazione {orario(r["pubblicata"])} · segnale {orario(r["segnale"])}\n'
             f'Prezzo indicativo {r["prezzo"]:.4f} {r["valuta"]} · movimento {r["variazione"]:+.2%} '
             f'· volume {r["volume"]:.1f}×\n' + (lettura[:700]+'\n' if lettura else '') + f'Valido fino alle {orario(r["scade"])} (ora del PC). '
@@ -323,7 +327,15 @@ def consegna(db, osserva=None, prezzi_grafico=None):
             elif foto:
                 ricevuta=api(token,"sendMessage",chat_id=r["chat"],text=didascalia,**risposta)
             else:
-                ricevuta=api(token,"sendMessage",chat_id=r["chat"],text=testo(r,prima),link_preview_options={"is_disabled":True})
+                messaggio=testo(r,prima)
+                if r["tipo"]=="ingresso" and not r["messaggio"]:
+                    try:
+                        from classifica import giudizio
+                        extra=giudizio(db,r["titolo"] or "")
+                    except Exception:
+                        extra=""  # il giudizio di Groq e' facoltativo: non deve fermare l'avviso
+                    messaggio+=("\n"+extra) if extra else ""
+                ricevuta=api(token,"sendMessage",chat_id=r["chat"],text=messaggio[:4000],link_preview_options={"is_disabled":True})
             accettato = ricevuta.get("date") if isinstance(ricevuta,dict) else None
             if not isinstance(accettato,(int,float)):
                 accettato=time.time()

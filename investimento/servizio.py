@@ -44,6 +44,8 @@ AIUTO = """Comandi disponibili
 /statistiche · riepilogo delle prove
 /riepilogo · riepilogo di oggi (arriva anche da solo alle 22:30 nei giorni feriali)
 /portafoglio · saldo dei portafogli virtuali da 1000 € finti per segnale
+/grafico SIMBOLO · grafico della seduta con l'ultima notizia (durante la seduta)
+/notizie SIMBOLO · ultimi titoli sullo strumento, con tema e giudizio di Groq
 /momentum on|off · avvisi della regola momentum o solo registro
 /limite N · massimo di avvisi al giorno (0 = tutti)
 I prezzi accettano la virgola. Il bot non invia ordini al broker."""
@@ -103,6 +105,47 @@ def testo_segnali(m, adesso):
     return "\n".join(righe) if righe else "Nessun segnale oggi."
 
 
+def notizie_simbolo(m, simbolo, adesso, finestra=86400):
+    """Titoli delle ultime 24 ore sullo strumento, dal piu' recente."""
+    from mercati import Strumento, notizie_strumento
+    s = next((x for x in m.lista if x.simbolo == simbolo), None) or Strumento(simbolo, simbolo, "azione", "")
+    return sorted(notizie_strumento(s, m.notizie, adesso, finestra), key=lambda n: -n.quando)
+
+
+def comando_notizie(m, simbolo, adesso):
+    from classifica import giudizio
+    from mercati import categoria, evento_societario
+    elenco = notizie_simbolo(m, simbolo, adesso)
+    if not elenco:
+        return f"{simbolo}: nessun titolo nelle ultime 24 ore tra le fonti lette."
+    righe = [f"{simbolo} · ultimi titoli"]
+    for n in elenco[:8]:
+        tema = evento_societario(n.titolo) or categoria(n.titolo)
+        extra = giudizio(m.diario.db, n.titolo)
+        righe.append(f"{orario(n.quando)} · {n.editore or n.fonte} · {tema}\n{n.titolo[:300]}"
+                     + (f"\n{extra}" if extra else "") + f"\n{n.url[:300]}")
+    return "\n\n".join(righe)
+
+
+def comando_grafico(m, simbolo, adesso):
+    from grafico_mercato import grafico
+    from mercati import quotazioni
+    p = m.prezzi.get(simbolo)
+    if not p:
+        try:
+            p = quotazioni(simbolo)
+        except Exception as e:
+            return f"{simbolo}: prezzi non disponibili ({str(e)[:80]})."
+    elenco = notizie_simbolo(m, simbolo, adesso)
+    ultima = elenco[0] if elenco else None
+    png, didascalia = grafico(p, simbolo, p.valuta, p.fine, adesso, ultima.quando if ultima else 0,
+                              ultima.titolo if ultima else "")
+    if not png:
+        return didascalia + " Il grafico è disponibile durante la seduta di quel mercato."
+    lettura = trend.testo(m.contesto(simbolo, adesso))
+    return dict(testo=f"{simbolo} · {lettura}" if lettura else "", foto=png, didascalia=didascalia)
+
+
 def esegui_comando(m, testo, adesso=None):
     """Esegue un comando Telegram e ritorna la risposta. Nessun effetto per testi sconosciuti."""
     adesso = adesso or time.time()
@@ -121,6 +164,11 @@ def esegui_comando(m, testo, adesso=None):
             return testo_segnali(m, adesso)
         if comando == "/statistiche":
             return report(db)
+        if comando in ("/grafico", "/notizie"):
+            if not argomenti:
+                return f"Scrivi il simbolo, per esempio {comando} NVDA"
+            simbolo = argomenti[0].upper()
+            return comando_grafico(m, simbolo, adesso) if comando == "/grafico" else comando_notizie(m, simbolo, adesso)
         if comando == "/portafoglio":
             return m.portafogli.testo(adesso)
         if comando == "/riepilogo":
@@ -205,6 +253,30 @@ class Comandi:
                 msg = u.get("message") or {}
                 if (msg.get("chat") or {}).get("id") == self.chat and msg.get("text"):
                     self.arrivati.put(msg["text"])
+
+    def documento(self, nome, dati, didascalia=""):
+        def invia():
+            try:
+                api(self.token, "sendDocument", chat_id=self.chat, document=dati, filename=nome,
+                    caption=didascalia[:1000])
+            except ErroreTelegram as e:
+                LOG.warning("documento Telegram non inviato · %s", e)
+        threading.Thread(target=invia, daemon=True).start()
+
+    def invia(self, elemento):
+        """Testo, (testo, png) oppure dict con chiavi testo, foto, documento=(nome, byte)."""
+        if isinstance(elemento, tuple):
+            elemento = dict(testo=elemento[0], foto=elemento[1])
+        elif isinstance(elemento, str):
+            elemento = dict(testo=elemento)
+        if elemento.get("documento"):
+            nome, dati = elemento["documento"]
+            self.documento(nome, dati, elemento.get("testo", ""))
+            return
+        if elemento.get("testo"):
+            self.rispondi(elemento["testo"])
+        if elemento.get("foto"):
+            self.foto(elemento["foto"], elemento.get("didascalia", "Portafogli virtuali"))
 
     def foto(self, png, didascalia=""):
         def invia():
@@ -336,12 +408,11 @@ def servi(db_path):
         m.passo()
         try:
             for messaggio in sorveglianza.controlla(m, time.time()):
-                testo, png = messaggio if isinstance(messaggio, tuple) else (messaggio, None)
-                LOG.info("sorveglianza · %s", testo.splitlines()[0])
+                testo = messaggio if isinstance(messaggio, str) else (
+                    messaggio[0] if isinstance(messaggio, tuple) else messaggio.get("testo", ""))
+                LOG.info("sorveglianza · %s", (testo.splitlines() or [""])[0])
                 if comandi:
-                    comandi.rispondi(testo)
-                    if png:
-                        comandi.foto(png, "Portafogli virtuali: saldo netto cumulato del mese")
+                    comandi.invia(messaggio)
         except Exception:
             LOG.exception("sorveglianza")
         if comandi:
@@ -353,7 +424,7 @@ def servi(db_path):
                 risposta = esegui_comando(m, testo)
                 LOG.info("comando · %s", testo.split()[0] if testo.split() else "")
                 if risposta:
-                    comandi.rispondi(risposta)
+                    comandi.invia(risposta)
         fermo.wait(2)
     if comandi:
         comandi.ferma.set()

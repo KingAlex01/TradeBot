@@ -22,6 +22,9 @@ from diario import Diario, REGOLA
 from mercati import (Strumento, collega_originali, esamina, evento_societario, giornaliero, notizie_strumento,
                      quotazioni_iex, raccogli, radice_ticker, strumenti, universo)
 from momentum import REGOLA_MOMENTUM, esamina_momentum
+from apertura import REGOLA_APERTURA, esamina_apertura
+import classifica
+from classifica import REGOLA_GROQ
 from portafogli import Portafogli
 from snapshot import aggiorna_barre
 from statistiche import aggiorna_controlli
@@ -66,6 +69,9 @@ class Motore:
         db.execute("CREATE TABLE IF NOT EXISTS giorni_regola (giorno TEXT, regola TEXT, PRIMARY KEY(giorno, regola))")
         self.groq = Groq(root, db)
         self.portafogli = Portafogli(db)
+        classifica.prepara(db)
+        self.coda_groq = queue.Queue()
+        self.classifica_attiva, self.prossima_classifica = False, 0
         self.invia_telegram = invia_telegram
         self.versione = 0
         self.notizie, self.letture = [], {}
@@ -86,6 +92,7 @@ class Motore:
         self.invio = None
         self.live, self.ultimi_tick = None, {}
         self.stati_live = {"Prezzi": "non avviato", "Notizie": "RSS circa 1 min"}
+        self.stati_dal = {}   # da quando ogni flusso e' nello stato attuale
         if diretta:
             self.avvia_diretta()
 
@@ -96,6 +103,7 @@ class Motore:
         self.live = None
         self.ultimi_tick.clear()
         self.stati_live = {"Prezzi": "connessione…", "Notizie": "RSS circa 1 min"}
+        self.stati_dal = {k: time.time() for k in self.stati_live}
         if Diretta:
             self.live = Diretta([s.simbolo for s in self.lista], self.key, self.secret)
         else:
@@ -146,6 +154,7 @@ class Motore:
             for messaggio in self.diario.aggiorna(self.prezzi, adesso, self.denaro):
                 self.avvisa(messaggio)
             self.aggiorna_portafogli(adesso)
+            self.ricevi_classifiche(adesso)
             if self.invia_telegram:
                 self.spedisci_telegram()
             self.groq.aggiorna(self.quotazione_ai)
@@ -199,7 +208,8 @@ class Motore:
             self.live.simboli = frozenset(s.simbolo for s in self.lista)
         notizie = self.aggiorna_notizie(adesso)
         self.aggiorna_dinamici(notizie, errori, adesso)
-        candidati, scartati = esamina(self.lista, self.prezzi, notizie, adesso)
+        self.avvia_classifica(notizie, adesso)
+        candidati, scartati = esamina(self.lista, self.prezzi, notizie, adesso, eventi_extra=self.eventi_groq())
         freschi = any(s.tipo == "azione" and s.simbolo in self.prezzi and self.prezzi[s.simbolo].fresco(adesso)
                       for s in self.lista)
         giorno = datetime.fromtimestamp(adesso).date().isoformat()
@@ -212,6 +222,7 @@ class Motore:
                         ON CONFLICT(giorno) DO UPDATE SET ultima=excluded.ultima,cicli=cicli+1""",
                         (giorno, adesso, adesso))
         self.valuta_ingresso(candidati, adesso, scartati)
+        self.valuta_apertura(notizie, adesso)
         nuovi_momentum = self.valuta_momentum(notizie, adesso)
         self.misure(adesso)
         self.ultima_scansione = adesso
@@ -263,7 +274,9 @@ class Motore:
             LOG.exception("lettura del trend di %s", simbolo)
             return None
 
-    def valuta_ingresso(self, candidati, adesso, scartati=()):
+    def valuta_ingresso(self, candidati, adesso, scartati=(), regola=None):
+        """Registra i candidati. regola: None per la regola delle notizie (con «Eventi Groq» per i
+        titoli riconosciuti solo da Groq), oppure il nome della regola da usare per tutti."""
         if scartati:
             try:
                 for x in scartati:
@@ -275,7 +288,8 @@ class Motore:
         notificati = []
         for candidato in candidati:
             simbolo = candidato[2]
-            if self.diario.registra(candidato, self.prezzi, adesso, capitale, costi, self.contesto(simbolo, adesso)):
+            nome = regola or (REGOLA if evento_societario(candidato[3].titolo) else REGOLA_GROQ)
+            if self.diario.registra(candidato, self.prezzi, adesso, capitale, costi, self.contesto(simbolo, adesso), nome):
                 notificati.append(simbolo)
                 if self.groq.chiave:
                     r = self.diario.db.execute("SELECT * FROM segnali WHERE simbolo=? AND segnale=? AND titolo=?",
@@ -284,6 +298,65 @@ class Motore:
         if notificati:
             self.avvisa("Nuovi segnali · " + ", ".join(notificati))
         return notificati
+
+    # ------------------------------------------------------------ classificazione Groq
+
+    def eventi_groq(self):
+        try:
+            return classifica.eventi(self.diario.db, time.time())
+        except Exception:
+            LOG.exception("lettura delle classificazioni Groq")
+            return frozenset()
+
+    def avvia_classifica(self, notizie, adesso):
+        """Manda a Groq i titoli nuovi collegati ad azioni seguite, una richiesta alla volta."""
+        if not self.groq.chiave or self.classifica_attiva or adesso < self.prossima_classifica:
+            return
+        try:
+            elementi = classifica.da_classificare(self.diario.db, self.lista, notizie, adesso)
+        except Exception:
+            LOG.exception("scelta dei titoli da classificare")
+            return
+        if not elementi:
+            return
+        self.classifica_attiva = True
+        chiave = self.groq.chiave
+
+        def esegui():
+            try:
+                self.coda_groq.put((elementi, classifica.richiedi(chiave, elementi), None))
+            except ValueError as e:
+                self.coda_groq.put((elementi, None, str(e)))
+        threading.Thread(target=esegui, daemon=True).start()
+
+    def ricevi_classifiche(self, adesso):
+        try:
+            elementi, risultati, errore = self.coda_groq.get_nowait()
+        except queue.Empty:
+            return
+        self.classifica_attiva = False
+        if errore:
+            # Quota o rete: i titoli restano da classificare e si riprova fra 10 minuti.
+            LOG.warning("classificazione Groq · %s", errore)
+            self.prossima_classifica = adesso+600
+            return
+        classifica.salva(self.diario.db, elementi, risultati, adesso)
+        positivi = sum(1 for r in risultati if r["evento"] and r["direzione"] == "positiva")
+        LOG.info("classificazione Groq · %d titoli, %d eventi positivi", len(elementi), positivi)
+
+    def volumi_medi(self):
+        return {s.simbolo: trend.volume_medio(giornaliero(s.simbolo), self.prezzi[s.simbolo].inizio)
+                for s in self.lista if s.tipo == "azione" and s.simbolo in self.prezzi}
+
+    def valuta_apertura(self, notizie, adesso):
+        """Regola «Notizia prima dell'apertura». Errori solo nel log."""
+        try:
+            candidati = esamina_apertura(self.lista, self.prezzi, notizie, adesso, self.volumi_medi(),
+                                         self.eventi_groq())
+            return self.valuta_ingresso(candidati, adesso, regola=REGOLA_APERTURA)
+        except Exception:
+            LOG.exception("valutazione della regola prima dell'apertura")
+            return []
 
     def valuta_momentum(self, notizie, adesso):
         try:
@@ -327,7 +400,7 @@ class Motore:
                 if precedente and dato.tempo < precedente.tempo:
                     continue
                 self.ultimi_tick[dato.simbolo] = dato
-                self.stati_live["Prezzi"] = "stream Yahoo connesso"
+                self.imposta_stato("Prezzi", "stream Yahoo connesso", adesso)
                 esito = self.diario.uscita_da_scambio(self.posizione(), dato, self.prezzi.get(dato.simbolo), adesso)
                 if esito:
                     self.avvisa(esito)
@@ -335,12 +408,18 @@ class Motore:
                 self.news_live[dato.url] = dato
                 nuovi_articoli = True
             else:
-                self.stati_live[tipo] = dato
+                self.imposta_stato(tipo, dato, adesso)
         if nuovi_articoli and self.prezzi:
             notizie = self.aggiorna_notizie(adesso)
-            candidati, scartati = esamina(self.lista, self.prezzi, notizie, adesso)
+            candidati, scartati = esamina(self.lista, self.prezzi, notizie, adesso, eventi_extra=self.eventi_groq())
             self.valuta_ingresso(candidati, adesso, scartati)
             self.versione += 1
+
+    def imposta_stato(self, flusso, stato, adesso):
+        if self.stati_live.get(flusso) != stato:
+            self.stati_live[flusso] = stato
+            self.stati_dal[flusso] = adesso
+            LOG.info("flusso %s · %s", flusso, stato)
 
     def aggiorna_iex(self, adesso):
         try:

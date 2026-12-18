@@ -76,7 +76,7 @@ class Diario:
                     simboli.add(r["simbolo"])
         return simboli
 
-    def registra(self, candidato, prezzi, ora, capitale=1000, costi=None, contesto=None):
+    def registra(self, candidato, prezzi, ora, capitale=1000, costi=None, contesto=None, regola=REGOLA):
         rapporto, movimento, simbolo, n = candidato
         p = prezzi[simbolo]
         lettura = trend.codifica(contesto)
@@ -93,7 +93,7 @@ class Diario:
                 WHERE NOT EXISTS(SELECT 1 FROM segnali WHERE giorno=? AND simbolo=? AND link=? AND link<>'')
                 RETURNING avvisato,id""",
                 (giorno, simbolo, p.valuta, ora, p.fine,p.barre[-1][1], n.titolo, n.url,
-                 n.quando, movimento, rapporto,capitale,costi,REGOLA,n.fonte,n.editore,n.originale,
+                 n.quando, movimento, rapporto,capitale,costi,regola,n.fonte,n.editore,n.originale,
                  n.ora_originale,lettura,giorno,giorno,simbolo,n.url)).fetchone()
             if r:
                 snapshot.registra_snapshot(self.db, giorno, ora, simbolo, n, p,

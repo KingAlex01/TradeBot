@@ -8,6 +8,10 @@
 
 Gli invii programmati sono annotati nel database, cosi' un riavvio non li ripete.
 """
+import gzip
+import os
+import sqlite3
+import tempfile
 from datetime import datetime, time as orario_giorno
 
 from momentum import REGOLA_MOMENTUM
@@ -20,12 +24,38 @@ QUOTA_FONTI = 0.5
 SERALE = orario_giorno(22, 30)
 SETTIMANALE = (5, orario_giorno(10, 0))   # sabato
 MENSILE = orario_giorno(9, 0)             # il primo del mese, per il mese precedente
+BACKUP = (6, orario_giorno(10, 0))         # domenica
+MINUTI_FLUSSO = 10
+LIMITE_BACKUP = 45_000_000                 # Telegram accetta file fino a 50 MB
 
 
 def prepara(db):
     with db:
         db.execute("""CREATE TABLE IF NOT EXISTS servizio_invii(
             tipo TEXT, chiave TEXT, inviato REAL, PRIMARY KEY(tipo, chiave))""")
+
+
+def backup_compresso(db):
+    """Copia coerente del database compressa con gzip, in byte."""
+    cartella = tempfile.mkdtemp(prefix="tradebot-")
+    percorso = os.path.join(cartella, "copia.sqlite3")
+    try:
+        copia = sqlite3.connect(percorso)
+        with copia:
+            db.backup(copia)
+        copia.close()
+        with open(percorso, "rb") as f:
+            return gzip.compress(f.read(), compresslevel=6)
+    finally:
+        try:
+            os.remove(percorso)
+            os.rmdir(cartella)
+        except OSError:
+            pass
+
+
+def mercato_usa_aperto(prezzi, ora):
+    return any(p.valuta == "USD" and p.inizio <= ora < p.fine for p in prezzi.values())
 
 
 def quota_errori(errori, letture):
@@ -110,12 +140,46 @@ class Sorveglianza:
         if adesso.weekday() == giorno_sett and adesso.time() >= ora_sett and not self.gia_inviato("settimanale", settimana):
             self.segna("settimanale", settimana, ora)
             messaggi.append("Report settimanale\n\n" + report(self.db))
+        messaggi += self._flussi(m, ora)
+        giorno_backup, ora_backup = BACKUP
+        if adesso.weekday() == giorno_backup and adesso.time() >= ora_backup and not self.gia_inviato("backup", settimana):
+            self.segna("backup", settimana, ora)
+            messaggi.append(self.backup(giorno))
         mese = f"{adesso.year:04d}-{adesso.month:02d}"
         if adesso.day == 1 and adesso.time() >= MENSILE and not self.gia_inviato("mensile", mese):
             self.segna("mensile", mese, ora)
             anno, precedente = (adesso.year, adesso.month-1) if adesso.month > 1 else (adesso.year-1, 12)
             messaggi.append(Portafogli(self.db).report_mensile(anno, precedente))
         return messaggi
+
+    def _flussi(self, m, ora):
+        """Allarmi sui flussi in diretta: prezzi Yahoo a mercato USA aperto, notizie Alpaca se configurate."""
+        stati = getattr(m, "stati_live", {}) or {}
+        dal = getattr(m, "stati_dal", {}) or {}
+        messaggi = []
+        if "Prezzi" in stati:
+            fermo = (stati["Prezzi"] != "stream Yahoo connesso" and mercato_usa_aperto(getattr(m, "prezzi", {}), ora)
+                     and ora-dal.get("Prezzi", self.avvio) >= MINUTI_FLUSSO*60)
+            messaggi += self._allarme("flusso prezzi", fermo,
+                f"⚠️ Flusso prezzi in diretta non attivo da almeno {MINUTI_FLUSSO} minuti a mercato aperto: {stati['Prezzi']}",
+                "✅ Flusso prezzi in diretta di nuovo attivo.")
+        if getattr(m, "key", "") and getattr(m, "secret", "") and "Notizie" in stati:
+            fermo = stati["Notizie"] != "diretta Alpaca" and ora-dal.get("Notizie", self.avvio) >= MINUTI_FLUSSO*60
+            messaggi += self._allarme("flusso notizie", fermo,
+                f"⚠️ Notizie Alpaca non in diretta da almeno {MINUTI_FLUSSO} minuti: {stati['Notizie']}",
+                "✅ Notizie Alpaca di nuovo in diretta.")
+        return messaggi
+
+    def backup(self, giorno):
+        try:
+            dati = backup_compresso(self.db)
+        except Exception as e:
+            return f"⚠️ Backup settimanale non riuscito: {e}"
+        if len(dati) > LIMITE_BACKUP:
+            return f"⚠️ Backup settimanale troppo grande per Telegram ({len(dati)/1e6:.0f} MB): scaricalo con scp."
+        return dict(testo=f"Backup settimanale del database ({len(dati)/1e6:.1f} MB compressi). Conservalo: "
+                          "per ripristinarlo decomprimilo e sostituisci tradebot-dati/mercati.sqlite3 a servizio fermo.",
+                    documento=(f"mercati-{giorno}.sqlite3.gz", dati))
 
     def _allarme(self, nome, attivo, testo, rientro):
         if attivo and nome not in self.allarmi:
