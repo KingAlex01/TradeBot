@@ -69,9 +69,15 @@ class Portafogli:
                          s["valuta"], s["regola"], s["barra_entrata"], s["entrata"], self.capitale, s["fine"], ora))
         return len(righe)
 
-    def aggiorna(self, prezzi, ora):
+    def aggiorna(self, prezzi, ora, scambi=None):
         """Fa avanzare le operazioni aperte con le barre disponibili. Ritorna (segnale_id, id, testo)
-        per ogni chiusura del gruppo «avvisi»."""
+        per ogni chiusura del gruppo «avvisi».
+
+        scambi: simbolo -> [(ora, prezzo, valuta)] degli scambi in diretta ricevuti dall'ultimo
+        controllo. Dopo l'ultima barra chiusa, il primo scambio che tocca obiettivo o soglia chiude
+        l'operazione a quel prezzo, come farebbe un ordine. Inversione, attivazione del trailing e
+        fine seduta restano sulle chiusure di minuto."""
+        scambi = scambi or {}
         messaggi = []
         aperte = self.db.execute("SELECT * FROM portafoglio WHERE stato='aperta'").fetchall()
         with self.db:
@@ -88,6 +94,8 @@ class Portafogli:
                         self._incompleta(r, ora, "barra d'ingresso assente nei dati")
                     continue
                 esito = uscite.percorri(barre, i, r["fine"], STRATEGIE[r["strategia"]], LACUNA)
+                if esito["stato"] == "aperta":
+                    esito = self._da_scambi(esito, r, scambi.get(r["simbolo"], ()))
                 if esito["stato"] == "chiusa":
                     lordo = esito["rendimento"]
                     spese = costi(r["euro"], r["valuta"])
@@ -107,6 +115,22 @@ class Portafogli:
                     self.db.execute("UPDATE portafoglio SET lordo=?, aggiornata=? WHERE id=?",
                                     (esito["rendimento"], ora, r["id"]))
         return messaggi
+
+    @staticmethod
+    def _da_scambi(esito, r, scambi):
+        """Chiude al primo scambio dopo l'ultima barra che tocca obiettivo o soglia, se c'e'."""
+        dopo = esito["ora"]+60
+        for t, prezzo, valuta in sorted(scambi):
+            if t < dopo or t < r["aperta"]+60 or t >= r["fine"]-uscite.MARGINE_FINE or (valuta and valuta != r["valuta"]):
+                continue
+            if esito.get("obiettivo") and prezzo >= esito["obiettivo"]:
+                motivo = "obiettivo (scambio)"
+            elif prezzo <= esito["soglia"]:
+                motivo = ("soglia mobile" if esito.get("soglia_mobile") else "soglia") + " (scambio)"
+            else:
+                continue
+            return dict(stato="chiusa", rendimento=prezzo/r["prezzo_in"]-1, motivo=motivo, ora=t-60)
+        return esito
 
     def _incompleta(self, r, ora, motivo):
         self.db.execute("UPDATE portafoglio SET stato='incompleta', motivo=?, aggiornata=? WHERE id=?",

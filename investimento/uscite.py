@@ -132,7 +132,8 @@ def percorri(barre, i, fine, uscita=ATTUALE, lacuna=60):
             return dict(stato="chiusa", rendimento=rendimento, motivo="inversione", ora=t)
         if t+60 >= fine-MARGINE_FINE:
             return dict(stato="chiusa", rendimento=rendimento, motivo="fine seduta", ora=t)
-    return dict(stato="aperta", rendimento=rendimento, ora=ultimo)
+    return dict(stato="aperta", rendimento=rendimento, ora=ultimo, obiettivo=obiettivo, soglia=soglia,
+                soglia_mobile=uscita.tipo == "trailing" and soglia >= entrata)
 
 
 def simula(barre, i, fine, uscita=ATTUALE, lacuna=60):

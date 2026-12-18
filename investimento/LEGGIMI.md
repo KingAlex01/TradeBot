@@ -199,7 +199,7 @@ Ogni segnale apre un'operazione finta da **1000 €** al prezzo d'ingresso della
 - **C · trailing**: limite iniziale −1,5%. Dopo +2% il limite sale al prezzo d'ingresso, poi segue il massimo a 1,5% di distanza. Nessun obiettivo fisso;
 - **D · volatilità**: obiettivo e limite a 2 e 1 volte la volatilità del titolo su 30 minuti.
 
-Tutte escono cinque minuti prima della fine della seduta. Il risultato è in euro **dopo i costi stimati**: 0,10% di spread per operazione completa più, per i titoli non in euro, 0,15% di cambio valuta per lato, a cambio costante durante la seduta.
+Tutte escono cinque minuti prima della fine della seduta. Obiettivo e soglia si controllano anche sugli **scambi in diretta** dello stream, tra una chiusura di minuto e l'altra: l'operazione si chiude al prezzo del primo scambio che li tocca, come farebbe un ordine, e il motivo riporta «(scambio)». Inversione, attivazione del trailing e fine seduta restano sulle chiusure di minuto. Il risultato è in euro **dopo i costi stimati**: 0,10% di spread per operazione completa più, per i titoli non in euro, 0,15% di cambio valuta per lato, a cambio costante durante la seduta.
 
 Le operazioni dei segnali avvisati formano il gruppo **avvisi**, che è il saldo che conta. Quelle dei segnali solo registrati (momentum, oltre il limite) formano il gruppo **registro**, che serve ad avere più dati.
 
@@ -210,6 +210,14 @@ Cosa arriva su Telegram:
 - **il primo del mese alle 9:00** arriva il report del mese precedente, con il grafico del saldo cumulato di ogni regola e il confronto con ingressi a caso negli stessi titoli e giorni.
 
 Lo stesso riepilogo è nella scheda **Statistiche**. Sono numeri simulati: il prezzo eseguibile su Trading 212 può essere diverso.
+
+### Filtro di qualità
+
+Prima di registrare un segnale, di qualsiasi regola, il monitor controlla due cose (`qualita.py`):
+- l'ultimo prezzo deve essere almeno **3** nella valuta del titolo;
+- il controvalore medio giornaliero (volume medio di 20 giorni per prezzo) deve essere almeno **5 milioni**. Senza storico giornaliero, il controvalore si stima dalla seduta in corso in proporzione al tempo trascorso.
+
+Sui titoli da pochi centesimi o poco scambiati lo spread è ampio, le barre hanno buchi e i risultati simulati non sono credibili. I segnali esclusi compaiono nel log una volta al giorno per titolo («segnale escluso dal filtro di qualità …»).
 
 ### Regola «Notizia prima dell'apertura»
 

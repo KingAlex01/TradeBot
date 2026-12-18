@@ -26,6 +26,7 @@ from apertura import REGOLA_APERTURA, esamina_apertura
 import classifica
 from classifica import REGOLA_GROQ
 from portafogli import Portafogli
+import qualita
 from snapshot import aggiorna_barre
 from statistiche import aggiorna_controlli
 from verifica_scenari import verifica_scenari
@@ -76,6 +77,7 @@ class Motore:
         self.versione = 0
         self.notizie, self.letture = [], {}
         self.dinamici, self.esclusi = {}, {}
+        self.scartati_qualita = set()   # (giorno, simbolo) gia' annotati nel log
         self.avvisa = avvisa or (lambda testo: LOG.info("avviso · %s", testo))
         self.prezzi, self.news_rss, self.news_live = {}, [], {}
         self.coda, self.coda_iex = queue.Queue(), queue.Queue()
@@ -93,6 +95,7 @@ class Motore:
         self.live, self.ultimi_tick = None, {}
         self.stati_live = {"Prezzi": "non avviato", "Notizie": "RSS circa 1 min"}
         self.stati_dal = {}   # da quando ogni flusso e' nello stato attuale
+        self.scambi = {}      # simbolo -> scambi in diretta dall'ultimo controllo dei portafogli
         if diretta:
             self.avvia_diretta()
 
@@ -288,6 +291,8 @@ class Motore:
         notificati = []
         for candidato in candidati:
             simbolo = candidato[2]
+            if not self.idoneo(simbolo, adesso):
+                continue
             nome = regola or (REGOLA if evento_societario(candidato[3].titolo) else REGOLA_GROQ)
             if self.diario.registra(candidato, self.prezzi, adesso, capitale, costi, self.contesto(simbolo, adesso), nome):
                 notificati.append(simbolo)
@@ -344,6 +349,15 @@ class Motore:
         positivi = sum(1 for r in risultati if r["evento"] and r["direzione"] == "positiva")
         LOG.info("classificazione Groq · %d titoli, %d eventi positivi", len(elementi), positivi)
 
+    def idoneo(self, simbolo, adesso):
+        """Filtro di qualita' (prezzo minimo e controvalore) prima di registrare un segnale."""
+        ok, motivo = qualita.idoneo(self.prezzi.get(simbolo), giornaliero(simbolo))
+        chiave = (datetime.fromtimestamp(adesso).date(), simbolo)
+        if not ok and chiave not in self.scartati_qualita:
+            self.scartati_qualita.add(chiave)
+            LOG.info("segnale escluso dal filtro di qualità · %s · %s", simbolo, motivo)
+        return ok
+
     def volumi_medi(self):
         return {s.simbolo: trend.volume_medio(giornaliero(s.simbolo), self.prezzi[s.simbolo].inizio)
                 for s in self.lista if s.tipo == "azione" and s.simbolo in self.prezzi}
@@ -367,6 +381,8 @@ class Motore:
             capitale, costi = self.capitale_costi
             notificati = []
             for rottura in esamina_momentum(azioni, self.prezzi, adesso, con_notizia, volumi):
+                if not self.idoneo(rottura.simbolo, adesso):
+                    continue
                 if self.diario.registra_momentum(rottura, self.prezzi, adesso, capitale, costi,
                                                  self.contesto(rottura.simbolo, adesso)):
                     notificati.append(f"{rottura.simbolo} ({rottura.schema})")
@@ -400,6 +416,9 @@ class Motore:
                 if precedente and dato.tempo < precedente.tempo:
                     continue
                 self.ultimi_tick[dato.simbolo] = dato
+                elenco = self.scambi.setdefault(dato.simbolo, [])
+                if len(elenco) < 2000:
+                    elenco.append((dato.tempo, dato.prezzo, dato.valuta))
                 self.imposta_stato("Prezzi", "stream Yahoo connesso", adesso)
                 esito = self.diario.uscita_da_scambio(self.posizione(), dato, self.prezzi.get(dato.simbolo), adesso)
                 if esito:
@@ -491,7 +510,8 @@ class Motore:
         """Apre e chiude le operazioni virtuali; ogni chiusura avvisata va in coda Telegram."""
         try:
             self.portafogli.apri(adesso)
-            chiusure = self.portafogli.aggiorna(self.prezzi, adesso)
+            scambi, self.scambi = self.scambi, {}
+            chiusure = self.portafogli.aggiorna(self.prezzi, adesso, scambi)
             if chiusure:
                 with self.diario.db:
                     for segnale_id, operazione, testo in chiusure:
