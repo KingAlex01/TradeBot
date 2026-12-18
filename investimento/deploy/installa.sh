@@ -14,6 +14,18 @@ sudo apt-get update -y
 sudo apt-get install -y git python3 python3-venv python3-pip tzdata
 sudo timedatectl set-timezone Europe/Rome || true
 
+# Le macchine piccole (es. VM.Standard.E2.1.Micro, 1 GB) restano senza memoria durante
+# l'installazione delle librerie o il disegno dei grafici: si aggiunge uno swap da 2 GB.
+memoria_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+if [ "$memoria_kb" -lt 2000000 ] && ! swapon --show | grep -q .; then
+    echo "==> Poca memoria ($((memoria_kb/1024)) MB): creo uno swap da 2 GB"
+    sudo fallocate -l 2G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=2048
+    sudo chmod 600 /swapfile
+    sudo mkswap /swapfile
+    sudo swapon /swapfile
+    grep -q "^/swapfile " /etc/fstab || echo "/swapfile none swap sw 0 0" | sudo tee -a /etc/fstab > /dev/null
+fi
+
 echo "==> Codice"
 if [ -d "$DEST/.git" ]; then
     git -C "$DEST" pull --ff-only
