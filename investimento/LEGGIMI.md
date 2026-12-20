@@ -21,6 +21,7 @@ Il bot oggi gira su una VM **Google Cloud e2-micro** (regione us-central1, gratu
 | `/limite 5` | massimo di avvisi al giorno (0 = tutti) |
 | `/riepilogo` | riepilogo della giornata |
 | `/portafoglio` | saldo dei portafogli virtuali |
+| `/conto` | conto unico da 1000 € che si reinveste, nelle versioni «primi arrivati» e «selettivo» |
 | `/grafico NVDA` | grafico della seduta con la linea dell'ultima notizia (durante la seduta) |
 | `/notizie NVDA` | ultimi titoli dello strumento, con tema e giudizio di Groq |
 
@@ -236,6 +237,33 @@ Con la chiave Groq, a ogni scansione i titoli nuovi che nominano un'azione segui
 Un titolo che il filtro a parole chiave non riconosce, ma che Groq giudica evento **positivo** con rilevanza almeno media, diventa candidato della regola **«Eventi riconosciuti da Groq»**. Valgono le stesse soglie di prezzo e volume della regola delle notizie, con statistiche separate.
 
 Dopo un errore o una quota esaurita la classificazione riprende dopo 10 minuti. Le risposte fuori schema vengono scartate, e i titoli arrivano al modello come dati da classificare, non come istruzioni.
+
+### Conto unico e punteggio dei segnali
+
+I portafogli virtuali mettono 1000 € su **ogni** segnale: misurano le regole, ma impegnano anche migliaia di euro insieme. Il **conto unico** (`conto.py`) simula invece un capitale vero di **1000 € che si reinveste**:
+- ogni ingresso usa **un terzo del valore attuale del conto** (contanti più posizioni ai prezzi correnti): con il conto a 1020 €, la posizione successiva è di 340 €;
+- al massimo **3 posizioni** aperte; un segnale che arriva con i posti pieni viene **saltato**, e nessuna posizione viene chiusa per fare posto a un'altra;
+- solo i segnali avvisati delle regole sulle notizie, mai il momentum, e niente due posizioni sullo stesso titolo;
+- se nella giornata il conto perde il **2%**, niente nuovi ingressi fino al giorno dopo; se guadagna il **5%**, chiude tutte le posizioni al prezzo corrente e si ferma per la giornata;
+- ingressi, uscite, scambi in diretta e costi sono quelli dei portafogli. Ci sono 4 conti, uno per regola d'uscita.
+
+La scelta si basa su un'analisi del 20/12/2026 su 89 segnali del backtest e sul giorno reale del 18/12. Dividere il conto in 3-5 posizioni senza cambi dava i risultati più stabili e i cali minori. Cambiare posizione era la politica peggiore, per i costi doppi e le uscite in momenti qualunque. Una sola posizione dipendeva da quale segnale arrivava per primo.
+
+**Punteggio.** Ogni segnale delle regole sulle notizie riceve un punteggio da 0 a 100 (`punteggio.py`), salvato e mostrato nell'avviso. Si basa su:
+- regola;
+- giudizio di Groq (rilevanza e direzione);
+- documento ufficiale;
+- rapporto di volume;
+- allineamento del trend;
+- tempo rimasto nella seduta (togliendo punti se il rialzo è già oltre il 4%).
+
+I pesi sono una stima iniziale da verificare con i dati.
+
+Ogni regola d'uscita ha due versioni del conto:
+- **primi arrivati**: entra nell'ordine di arrivo, finché ci sono posti;
+- **selettivo**: entra solo con punteggio almeno **65**, così i posti non si riempiono di segnali mediocri, perché non si sa se più tardi ne arriveranno di migliori. Se più segnali arrivano insieme, passa prima il punteggio più alto.
+
+Cosa arriva su Telegram: `/conto` mostra i valori, il riepilogo serale include i conti, e il primo del mese arriva il loro report con il grafico (linee tratteggiate per i selettivi). Un messaggio arriva anche quando un conto si ferma per un limite giornaliero. Nel rigioco del 18/12 il conto «primi arrivati» ha riempito i posti con SOFI, NVDA e AAPL e ha saltato RKLB (punteggio 89); il «selettivo» ha saltato SOFI (59) e preso RKLB. Un giorno solo non basta a dire quale versione renda di più.
 
 ### Perché i segnali sono pochi e universo dinamico
 

@@ -140,6 +140,18 @@ def eventi(db, ora):
         AND direzione='positiva' AND rilevanza>=? AND quando>=?""", (RILEVANZA_MINIMA, ora-FINESTRA-6*3600)))
 
 
+def valutazione(db, titolo):
+    """dict(evento, direzione, rilevanza, tipo) della classificazione di un titolo, oppure None."""
+    try:
+        r = db.execute("SELECT evento,direzione,rilevanza,tipo FROM groq_classifiche WHERE titolo=?",
+                       (chiave_titolo(titolo),)).fetchone()
+    except sqlite3.Error:
+        return None
+    if not r or r[0] is None:
+        return None
+    return dict(evento=bool(r[0]), direzione=r[1], rilevanza=r[2], tipo=r[3])
+
+
 def giudizio(db, titolo):
     """Testo breve della classificazione di un titolo, o stringa vuota."""
     try:

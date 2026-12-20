@@ -44,6 +44,7 @@ AIUTO = """Comandi disponibili
 /statistiche · riepilogo delle prove
 /riepilogo · riepilogo di oggi (arriva anche da solo alle 22:30 nei giorni feriali)
 /portafoglio · saldo dei portafogli virtuali da 1000 € finti per segnale
+/conto · conto unico da 1000 € che si reinveste (primi arrivati e selettivo)
 /grafico SIMBOLO · grafico della seduta con l'ultima notizia (durante la seduta)
 /notizie SIMBOLO · ultimi titoli sullo strumento, con tema e giudizio di Groq
 /momentum on|off · avvisi della regola momentum o solo registro
@@ -169,6 +170,8 @@ def esegui_comando(m, testo, adesso=None):
                 return f"Scrivi il simbolo, per esempio {comando} NVDA"
             simbolo = argomenti[0].upper()
             return comando_grafico(m, simbolo, adesso) if comando == "/grafico" else comando_notizie(m, simbolo, adesso)
+        if comando == "/conto":
+            return m.conto.testo(adesso, m.prezzi)
         if comando == "/portafoglio":
             return m.portafogli.testo(adesso)
         if comando == "/riepilogo":

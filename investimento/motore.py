@@ -27,6 +27,8 @@ import classifica
 from classifica import REGOLA_GROQ
 from portafogli import Portafogli
 import qualita
+import punteggio
+from conto import Conto
 from snapshot import aggiorna_barre
 from statistiche import aggiorna_controlli
 from verifica_scenari import verifica_scenari
@@ -70,6 +72,7 @@ class Motore:
         db.execute("CREATE TABLE IF NOT EXISTS giorni_regola (giorno TEXT, regola TEXT, PRIMARY KEY(giorno, regola))")
         self.groq = Groq(root, db)
         self.portafogli = Portafogli(db)
+        self.conto = Conto(db)
         classifica.prepara(db)
         self.coda_groq = queue.Queue()
         self.classifica_attiva, self.prossima_classifica = False, 0
@@ -294,7 +297,10 @@ class Motore:
             if not self.idoneo(simbolo, adesso):
                 continue
             nome = regola or (REGOLA if evento_societario(candidato[3].titolo) else REGOLA_GROQ)
-            if self.diario.registra(candidato, self.prezzi, adesso, capitale, costi, self.contesto(simbolo, adesso), nome):
+            lettura = self.contesto(simbolo, adesso)
+            avvisato = self.diario.registra(candidato, self.prezzi, adesso, capitale, costi, lettura, nome)
+            self.assegna_punteggio(candidato, nome, lettura, adesso)
+            if avvisato:
                 notificati.append(simbolo)
                 if self.groq.chiave:
                     r = self.diario.db.execute("SELECT * FROM segnali WHERE simbolo=? AND segnale=? AND titolo=?",
@@ -348,6 +354,21 @@ class Motore:
         classifica.salva(self.diario.db, elementi, risultati, adesso)
         positivi = sum(1 for r in risultati if r["evento"] and r["direzione"] == "positiva")
         LOG.info("classificazione Groq · %d titoli, %d eventi positivi", len(elementi), positivi)
+
+    def assegna_punteggio(self, candidato, regola, lettura, adesso):
+        """Calcola e salva il punteggio del segnale appena registrato (per il conto selettivo)."""
+        rapporto, movimento, simbolo, n = candidato
+        try:
+            p = self.prezzi.get(simbolo)
+            totale, parti = punteggio.calcola(regola, rapporto, movimento, lettura,
+                                              classifica.valutazione(self.diario.db, n.titolo),
+                                              bool(n.originale), adesso, p.fine if p else None)
+            with self.diario.db:
+                self.diario.db.execute("""UPDATE segnali SET punteggio=?, punteggio_dettaglio=?
+                    WHERE simbolo=? AND segnale=? AND titolo=? AND punteggio IS NULL""",
+                    (totale, punteggio.testo(totale, parti), simbolo, adesso, n.titolo))
+        except Exception:
+            LOG.exception("punteggio del segnale %s", simbolo)
 
     def idoneo(self, simbolo, adesso):
         """Filtro di qualita' (prezzo minimo e controvalore) prima di registrare un segnale."""
@@ -512,6 +533,8 @@ class Motore:
             self.portafogli.apri(adesso)
             scambi, self.scambi = self.scambi, {}
             chiusure = self.portafogli.aggiorna(self.prezzi, adesso, scambi)
+            chiusure += self.conto.aggiorna(self.prezzi, adesso, scambi, self.ultimi_tick)
+            self.conto.apri(adesso, self.prezzi, self.ultimi_tick)
             if chiusure:
                 with self.diario.db:
                     for segnale_id, operazione, testo in chiusure:

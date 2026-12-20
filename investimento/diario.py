@@ -37,8 +37,12 @@ class Diario:
                 self.db.execute("DROP TABLE segnali_precedenti")
             else:
                 self.db.execute(schema)
-            if "contesto" not in [c[1] for c in self.db.execute("PRAGMA table_info(segnali)")]:
+            colonne_segnali = [c[1] for c in self.db.execute("PRAGMA table_info(segnali)")]
+            if "contesto" not in colonne_segnali:
                 self.db.execute("ALTER TABLE segnali ADD COLUMN contesto TEXT")
+            if "punteggio" not in colonne_segnali:
+                self.db.execute("ALTER TABLE segnali ADD COLUMN punteggio REAL")
+                self.db.execute("ALTER TABLE segnali ADD COLUMN punteggio_dettaglio TEXT")
             self.db.execute("""CREATE TABLE IF NOT EXISTS preferenze_avvisi(
                 id INTEGER PRIMARY KEY CHECK(id=1), massimo INTEGER DEFAULT 0, spese_extra REAL)""")
             self.db.execute("INSERT OR IGNORE INTO preferenze_avvisi(id) VALUES(1)")

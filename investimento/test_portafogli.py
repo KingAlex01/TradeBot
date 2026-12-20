@@ -124,8 +124,9 @@ class PortafogliTest(unittest.TestCase):
         m.ultima_scansione = primo-30
         messaggi = s.controlla(m, primo)
         mensili = [x for x in messaggi if isinstance(x, tuple)]
-        self.assertEqual(len(mensili), 1)
+        self.assertEqual(len(mensili), 2)          # portafogli per segnale e conto unico
         self.assertIn("REPORT DEL MESE 12/2026", mensili[0][0])
+        self.assertIn("CONTO UNICO · mese 12/2026", mensili[1][0])
         self.assertFalse([x for x in s.controlla(m, primo+60) if isinstance(x, tuple)])
 
 

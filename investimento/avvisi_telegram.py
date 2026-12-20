@@ -237,6 +237,9 @@ def testo(r,q=None):
                 'Nessun titolo recente riconosciuto sulla società: controlla le notizie prima di decidere.')
     regola = trend.colonna(r, "regola")
     etichetta = f' · {regola}' if regola and regola not in ("Eventi annunciati", "Iniziale") else ""
+    dettaglio = trend.colonna(r, "punteggio_dettaglio")
+    if dettaglio:
+        lettura = (lettura + "\n" if lettura else "") + dettaglio[:400]
     return (f'Ingresso da valutare · {r["simbolo"]}{etichetta}\n{r["titolo"][:600]}\n'
             f'Pubblicazione {orario(r["pubblicata"])} · segnale {orario(r["segnale"])}\n'
             f'Prezzo indicativo {r["prezzo"]:.4f} {r["valuta"]} · movimento {r["variazione"]:+.2%} '

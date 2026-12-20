@@ -15,6 +15,7 @@ import tempfile
 from datetime import datetime, time as orario_giorno
 
 from momentum import REGOLA_MOMENTUM
+from conto import Conto
 from portafogli import Portafogli
 from statistiche import report
 
@@ -88,6 +89,11 @@ def riepilogo_giorno(db, giorno, scansioni=None):
     if oggi:
         righe.append("Portafogli virtuali oggi (segnali avvisati):")
         righe += ["  " + x for x in portafogli.righe_totali(oggi)]
+    conto = Conto(db)
+    righe.append("Conto unico (1000 € iniziali, si reinveste) · primi arrivati:")
+    righe += ["  " + x for x in conto.righe(metodo="primi")]
+    righe.append("Conto unico · selettivo:")
+    righe += ["  " + x for x in conto.righe(metodo="selettivo")]
     aperta = db.execute("SELECT simbolo,acquisto,valuta FROM segnali WHERE manuale IN ('aperta','avviso uscita')").fetchone()
     if aperta:
         righe.append(f'Posizione registrata ancora aperta: {aperta["simbolo"]} a {aperta["acquisto"]:.4f} {aperta["valuta"]}')
@@ -150,6 +156,7 @@ class Sorveglianza:
             self.segna("mensile", mese, ora)
             anno, precedente = (adesso.year, adesso.month-1) if adesso.month > 1 else (adesso.year-1, 12)
             messaggi.append(Portafogli(self.db).report_mensile(anno, precedente))
+            messaggi.append(Conto(self.db).report_mensile(anno, precedente))
         return messaggi
 
     def _flussi(self, m, ora):
