@@ -118,8 +118,11 @@ class Diario:
             self.db.execute("UPDATE preferenze_avvisi SET momentum=? WHERE id=1", (int(bool(attivi)),))
 
     def registra_momentum(self, rottura, prezzi, ora, capitale=1000, costi=None, contesto=None):
-        """Una sola rottura per strumento e giorno. Con gli avvisi momentum disattivati o oltre il
-        limite giornaliero la riga resta «solo registro» ma la prova simulata parte comunque.
+        """Una sola rottura per strumento e giorno, e nessuna se lo strumento ha gia' un segnale
+        di un'altra regola nello stesso giorno: la notizia puo' essere uscita da piu' dei 90 minuti
+        guardati dal motore, ma la rottura non e' «senza notizia» (HAWK il 21/12/2026: avviso doppio
+        e operazione contata due volte). Con gli avvisi momentum disattivati o oltre il limite
+        giornaliero la riga resta «solo registro» ma la prova simulata parte comunque.
         Ritorna True se il segnale va avvisato."""
         r, p = rottura, prezzi[rottura.simbolo]
         lettura = trend.codifica(contesto)
@@ -133,11 +136,11 @@ class Diario:
                 FROM (SELECT spese_extra, momentum AND (massimo=0 OR
                      (SELECT COUNT(*) FROM segnali WHERE giorno=? AND avvisato=1)<massimo) AS ammesso
                      FROM preferenze_avvisi WHERE id=1)
-                WHERE NOT EXISTS(SELECT 1 FROM segnali WHERE giorno=? AND simbolo=? AND regola=?)
+                WHERE NOT EXISTS(SELECT 1 FROM segnali WHERE giorno=? AND simbolo=?)
                 RETURNING avvisato,id""",
                 (giorno, r.simbolo, p.valuta, ora, p.fine, p.barre[-1][1], r.descrizione, r.quando,
                  r.movimento, r.rapporto, capitale, costi, REGOLA_MOMENTUM, FONTE_MOMENTUM, r.schema,
-                 lettura, giorno, giorno, r.simbolo, REGOLA_MOMENTUM)).fetchone()
+                 lettura, giorno, giorno, r.simbolo)).fetchone()
             if riga:
                 evento = Notizia(r.descrizione, "", r.quando, FONTE_MOMENTUM, r.schema)
                 snapshot.registra_snapshot(self.db, giorno, ora, r.simbolo, evento, p,

@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime
 
 import backtest
 import momentum
@@ -115,6 +116,16 @@ class RegistrazioneTest(unittest.TestCase):
             self.d.db.execute("UPDATE preferenze_avvisi SET massimo=1")
         r2 = momentum.Rottura("Y", "Range d'apertura", "y", self.r.quando, 1, 1, 3, 0.01)
         self.assertFalse(self.d.registra_momentum(r2, {"Y": self.p}, ora_di(self.p)))
+
+    def test_niente_momentum_se_il_titolo_ha_gia_un_segnale_da_notizia(self):
+        self.d.imposta_momentum(True)
+        giorno = datetime.fromtimestamp(ora_di(self.p)).date().isoformat()
+        with self.d.db:
+            self.d.db.execute("INSERT INTO segnali(giorno,simbolo,regola,avvisato) VALUES(?,?,?,1)",
+                              (giorno, "X", "Eventi riconosciuti da Groq"))
+        self.assertFalse(self.d.registra_momentum(self.r, {"X": self.p}, ora_di(self.p)))
+        self.assertEqual(self.d.db.execute("SELECT COUNT(*) FROM segnali WHERE regola=?",
+                                           (REGOLA_MOMENTUM,)).fetchone()[0], 0)
 
     def test_testo_telegram_e_statistiche(self):
         self.d.imposta_momentum(True)
