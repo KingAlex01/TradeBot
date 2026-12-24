@@ -125,7 +125,7 @@ class Portafogli:
                 continue
             if esito.get("obiettivo") and prezzo >= esito["obiettivo"]:
                 motivo = "obiettivo (scambio)"
-            elif prezzo <= esito["soglia"]:
+            elif esito.get("soglia") is not None and prezzo <= esito["soglia"]:
                 motivo = ("soglia mobile" if esito.get("soglia_mobile") else "soglia") + " (scambio)"
             else:
                 continue

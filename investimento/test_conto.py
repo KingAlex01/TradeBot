@@ -3,7 +3,7 @@ from datetime import datetime
 
 import punteggio
 from avvisi_telegram import prepara as prepara_telegram
-from conto import CAPITALE, Conto, SOGLIA_SELETTIVO
+from conto import CAPITALE, ETF, SPREAD_ETF, SOGLIA_SELETTIVO, TASSO_CONTANTI, Conto
 from diario import Diario
 from mercati import Prezzi
 from portafogli import costi
@@ -154,6 +154,103 @@ class ContoTest(unittest.TestCase):
         report, png = self.conto.report_mensile(2026, 12)
         self.assertIn("CONTO UNICO · mese 12/2026", report)
         self.assertTrue(png.startswith(b"\x89PNG"))
+
+
+XETRA = INIZIO - 390*60      # 9:00, la seduta Xetra finisce alle 17:30 (INIZIO+120 minuti)
+
+
+class ProveTest(ContoTest):
+    """Conti di prova aggiunti il 24/12/2026: E, F, G, H, I, J ed ETF fermo."""
+
+    def etf(self, ora, prezzo=100.0, giorno=0):
+        inizio = XETRA + giorno*86400
+        n = max(1, int((ora-inizio)//60))
+        self.prezzi[ETF] = Prezzi("EUR", inizio, inizio+510*60, 0,
+                                  [(inizio+i*60, prezzo, 0) for i in range(n)], prezzo)
+
+    def test_stop_largo_resta_dove_a_esce(self):
+        self.segnale("AAA")
+        self.quote("AAA", [100.0]*31 + [99.5, 98.8, 100.5, 103, 105.2])
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        self.conto.aggiorna(self.prezzi, INIZIO+37*60)
+        self.assertEqual(self.operazioni("A")["AAA"]["motivo"], "soglia")
+        self.assertEqual(self.operazioni("E")["AAA"]["motivo"], "obiettivo")
+
+    def test_meta_conto(self):
+        self.segnale("AAA")
+        self.quote("AAA", piatta())
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        self.assertAlmostEqual(self.operazioni("G")["AAA"]["importo"], CAPITALE/2)
+
+    def test_piu_giorni_tiene_la_notte_e_segue_il_massimo(self):
+        self.segnale("AAA")
+        self.quote("AAA", [100.0]*31 + [101, 102.5, 104])
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        self.conto.aggiorna(self.prezzi, INIZIO+34*60)
+        self.conto.aggiorna({}, FINE+7200)          # fine seduta senza dati: la posizione su piu' giorni resta
+        f = self.operazioni("F")["AAA"]
+        self.assertEqual((f["stato"], f["massimo"], f["sedute"]), ("aperta", 104, 1))
+        self.assertEqual(self.operazioni("A")["AAA"]["stato"], "chiusa")
+        domani = INIZIO+86400
+        self.prezzi["AAA"] = Prezzi("USD", domani, FINE+86400, 0,
+                                    [(domani, 103.5, 1000), (domani+60, 102.0, 1000), (domani+120, 100.5, 1000)], 104)
+        self.conto.aggiorna(self.prezzi, domani+180)
+        f = self.operazioni("F")["AAA"]
+        self.assertEqual((f["stato"], f["motivo"]), ("chiusa", "soglia mobile"))
+        self.assertAlmostEqual(f["lordo"], 0.005)    # 104 × 0,97 = 100,88: chiude a 100,5
+
+    def test_interessi_sui_contanti(self):
+        self.conto.aggiorna({}, INIZIO)
+        self.conto.aggiorna({}, INIZIO+3*86400)
+        self.assertAlmostEqual(self.conto.stato("H")["cassa"], CAPITALE*(1+TASSO_CONTANTI*3/365))
+        self.assertAlmostEqual(self.conto.stato("A")["cassa"], CAPITALE)
+
+    def test_etf_giorno_e_settimana(self):
+        self.etf(XETRA+5*60)
+        self.conto.aggiorna(self.prezzi, XETRA+5*60)
+        quote = CAPITALE*2/3*(1-SPREAD_ETF)/100
+        for chiave in ("I", "J"):
+            s = self.conto.stato(chiave)
+            self.assertAlmostEqual(s["cassa"], CAPITALE/3)
+            self.assertAlmostEqual(s["etf"], quote)
+        self.assertAlmostEqual(self.conto.stato("ETF")["etf"], CAPITALE*(1-SPREAD_ETF)/100)
+        # Due segnali con Xetra aperta: il secondo vende l'ETF che serve.
+        for s in ("AAA", "BBB"):
+            self.segnale(s)
+            self.quote(s, piatta())
+        self.etf(INIZIO+31*60)
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        i = self.operazioni("I")
+        self.assertEqual({r["stato"] for r in i.values()}, {"aperta"})
+        valore = CAPITALE - CAPITALE*2/3*SPREAD_ETF
+        self.assertAlmostEqual(i["BBB"]["importo"], valore/3, places=1)   # AAA vale gia' +0,01%
+        self.assertLess(self.conto.stato("I")["etf"], quote)
+        # Dopo la chiusura di Xetra l'ETF non si vende: senza contanti il segnale salta.
+        self.segnale("CCC", minuto=150)
+        self.quote("CCC", piatta(160))
+        self.etf(INIZIO+151*60)
+        self.conto.apri(INIZIO+151*60, self.prezzi)
+        self.assertIn("Xetra chiusa", self.operazioni("I")["CCC"]["motivo"])
+        # Il giorno dopo (stessa settimana) I ricompra l'ETF, J no.
+        self.conto.aggiorna({}, FINE+3601)
+        cassa_j = self.conto.stato("J")["cassa"]
+        self.etf(XETRA+86400+5*60, giorno=1)
+        self.conto.aggiorna(self.prezzi, XETRA+86400+5*60)
+        self.assertAlmostEqual(self.conto.stato("J")["cassa"], cassa_j)
+        s = self.conto.stato("I")
+        self.assertAlmostEqual(s["cassa"], self.conto.valore("I", self.prezzi)/3, delta=0.1)   # meno lo spread dell'acquisto
+
+    def test_testo_con_le_prove(self):
+        testo = self.conto.testo(INIZIO, self.prezzi)
+        self.assertIn("Prove dal", testo)
+        self.assertIn("ETF fermo", testo)
+
+    def test_volatilita_con_ingresso_nei_primi_minuti(self):
+        import uscite
+        barre = serie([100.0, 100.2, 99.9, 100.1] + [100 + (i % 3)*0.1 for i in range(30)])
+        esito = uscite.percorri(barre, 3, FINE, uscite.VOLATILITA)
+        self.assertEqual(esito["stato"], "aperta")
+        self.assertIsNotNone(esito["soglia"])
 
 
 class PunteggioTest(unittest.TestCase):

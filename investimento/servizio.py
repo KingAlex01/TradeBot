@@ -44,7 +44,7 @@ AIUTO = """Comandi disponibili
 /statistiche · riepilogo delle prove
 /riepilogo · riepilogo di oggi (arriva anche da solo alle 22:30 nei giorni feriali)
 /portafoglio · saldo dei portafogli virtuali da 1000 € finti per segnale
-/conto · conto unico da 1000 € che si reinveste (primi arrivati e selettivo)
+/conto · conto unico da 1000 € che si reinveste (primi arrivati, selettivo e conti di prova con ETF)
 /grafico SIMBOLO · grafico della seduta con l'ultima notizia (durante la seduta)
 /notizie SIMBOLO · ultimi titoli sullo strumento, con tema e giudizio di Groq
 /momentum on|off · avvisi della regola momentum o solo registro

@@ -21,7 +21,7 @@ Il bot oggi gira su una VM **Google Cloud e2-micro** (regione us-central1, gratu
 | `/limite 5` | massimo di avvisi al giorno (0 = tutti) |
 | `/riepilogo` | riepilogo della giornata |
 | `/portafoglio` | saldo dei portafogli virtuali |
-| `/conto` | conto unico da 1000 € che si reinveste, nelle versioni «primi arrivati» e «selettivo» |
+| `/conto` | conto unico da 1000 € che si reinveste: «primi arrivati», «selettivo» e conti di prova (con l'ETF di riferimento) |
 | `/grafico NVDA` | grafico della seduta con la linea dell'ultima notizia (durante la seduta) |
 | `/notizie NVDA` | ultimi titoli dello strumento, con tema e giudizio di Groq |
 
@@ -264,6 +264,24 @@ Ogni regola d'uscita ha due versioni del conto:
 - **selettivo**: entra solo con punteggio almeno **65**, così i posti non si riempiono di segnali mediocri, perché non si sa se più tardi ne arriveranno di migliori. Se più segnali arrivano insieme, passa prima il punteggio più alto.
 
 Cosa arriva su Telegram: `/conto` mostra i valori, il riepilogo serale include i conti, e il primo del mese arriva il loro report con il grafico (linee tratteggiate per i selettivi). Un messaggio arriva anche quando un conto si ferma per un limite giornaliero. Nel rigioco del 18/12 il conto «primi arrivati» ha riempito i posti con SOFI, NVDA e AAPL e ha saltato RKLB (punteggio 89); il «selettivo» ha saltato SOFI (59) e preso RKLB. Un giorno solo non basta a dire quale versione renda di più.
+
+### Conti di prova dal 24/12/2026
+
+I conti sopra restano identici fino al report di febbraio, così il confronto non si rompe. Accanto partono, da 1000 € ciascuno, sette conti di prova sugli stessi segnali dei «primi arrivati». Servono a rispondere a tre domande nate dai primi giorni:
+
+- **lo stop a −1% è troppo stretto?** Il 23/12 Seabridge è uscita a −1,16% e ha chiuso la seduta a +2,7%. Il conto **E** usa +5% / −2,5%;
+- **conviene tenere i titoli più di un giorno?** Le ricerche sulla deriva dopo i risultati trovano il seguito su più giorni, non in giornata. Il conto **F** tiene la posizione anche di notte, fino a 10 sedute. Parte con un limite a −3%; dopo +3% il limite sale al prezzo d'ingresso e poi segue il massimo a 3% di distanza. Un'apertura sotto il limite chiude al primo prezzo della seduta. Il bot continua a leggere i prezzi dei titoli ancora aperti;
+- **i soldi fermi possono rendere?** Con 1-2 segnali al giorno, per gran parte della seduta il conto è in contanti. Per questo ci sono quattro conti:
+  - **G** usa 2 posizioni da metà conto invece di 3 da un terzo;
+  - **H** è come A, più gli interessi sui contanti al 2,5% annuo, il tasso indicativo di Trading 212 (verifica quello attuale nell'app);
+  - **I** è come A, ma ogni mattina all'apertura di Xetra mette nell'ETF i contanti oltre la riserva di un posto. Quando arriva un segnale e mancano contanti vende l'ETF che serve, se Xetra è aperta (9:00–17:30). Dopo la chiusura usa solo i contanti rimasti, altrimenti il segnale salta;
+  - **J** è come I, ma ricompra l'ETF solo il primo giorno di borsa della settimana.
+
+**ETF fermo** è il riferimento da battere: 1000 € nell'ETF, senza fare altro.
+
+L'ETF è **Vanguard FTSE All-World UCITS ad accumulazione** su Xetra (`VWCE.DE`, in euro): circa 3.700 società di tutto il mondo in un solo strumento, acquistabile su Trading 212 senza commissioni. Il costo stimato è 0,05% di spread per lato. Il simbolo è in `strumenti.csv` con tipo `etf`, quindi non genera segnali.
+
+Correzione del 24/12: con la regola **D · volatilità**, un ingresso nei primi 15 minuti della seduta non aveva abbastanza barre per misurare la volatilità e l'operazione si chiudeva subito come incompleta (Anthropic il 23/12). Ora i livelli si fissano appena le barre bastano e, fino ad allora, vale solo la fine seduta.
 
 ### Perché i segnali sono pochi e universo dinamico
 

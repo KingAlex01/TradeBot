@@ -94,6 +94,8 @@ def riepilogo_giorno(db, giorno, scansioni=None):
     righe += ["  " + x for x in conto.righe(metodo="primi")]
     righe.append("Conto unico · selettivo:")
     righe += ["  " + x for x in conto.righe(metodo="selettivo")]
+    righe.append("Conti di prova (stop largo, più giorni, metà conto, interessi, ETF):")
+    righe += ["  " + x for x in conto.righe(gruppo="prove")]
     aperta = db.execute("SELECT simbolo,acquisto,valuta FROM segnali WHERE manuale IN ('aperta','avviso uscita')").fetchone()
     if aperta:
         righe.append(f'Posizione registrata ancora aperta: {aperta["simbolo"]} a {aperta["acquisto"]:.4f} {aperta["valuta"]}')

@@ -176,6 +176,7 @@ class Motore:
             manuale IN ('da valutare','aperta','avviso uscita') OR prova IN ('attesa','in corso')
             UNION SELECT s.simbolo FROM verifiche_scenari v JOIN segnali s ON s.id=v.segnale_id
             WHERE v.esito IS NULL
+            UNION SELECT simbolo FROM conto_operazioni WHERE stato='aperta'
             UNION SELECT simbolo FROM barre_giorno WHERE chiuso=0 AND fine>?""", (adesso-900,))]
         rinnova = adesso-self.ultimo_elenco >= INTERVALLO_UNIVERSO
         attivi = sorted(s for s, scadenza in self.dinamici.items() if scadenza > adesso)

@@ -109,7 +109,11 @@ def percorri(barre, i, fine, uscita=ATTUALE, lacuna=60):
     insufficienti per la regola)."""
     livelli = soglie(uscita, barre, i)
     if not livelli:
-        return dict(stato="incompleta", motivo="dati insufficienti")
+        if uscita.tipo != "volatilita":
+            return dict(stato="incompleta", motivo="dati insufficienti")
+        # Ingresso nei primi minuti della seduta: la volatilita' si misura appena ci sono abbastanza
+        # barre, intanto vale solo la fine seduta (prima si chiudeva subito come «incompleta»).
+        livelli = (None, None)
     obiettivo, soglia = livelli
     entrata, ultimo, massimo = barre[i][1], barre[i][0], barre[i][1]
     girato = _inversioni(barre) if uscita.tipo == "inversione" else None
@@ -121,11 +125,15 @@ def percorri(barre, i, fine, uscita=ATTUALE, lacuna=60):
         ultimo = t
         rendimento = prezzo/entrata-1
         massimo = max(massimo, prezzo)
+        if soglia is None:
+            sigma = volatilita_30(barre, k)
+            if sigma:
+                obiettivo, soglia = entrata*(1+uscita.sopra*sigma), entrata*(1-uscita.sotto*sigma)
         if uscita.tipo == "trailing" and massimo >= entrata*(1+uscita.attivazione):
             soglia = max(soglia, entrata, massimo*(1-uscita.distanza))
         if obiettivo and prezzo >= obiettivo:
             return dict(stato="chiusa", rendimento=rendimento, motivo="obiettivo", ora=t)
-        if prezzo <= soglia:
+        if soglia is not None and prezzo <= soglia:
             motivo = "soglia mobile" if uscita.tipo == "trailing" and soglia >= entrata else "soglia"
             return dict(stato="chiusa", rendimento=rendimento, motivo=motivo, ora=t)
         if girato and girato[k] and t-barre[i][0] >= uscita.attesa*60:
@@ -133,7 +141,7 @@ def percorri(barre, i, fine, uscita=ATTUALE, lacuna=60):
         if t+60 >= fine-MARGINE_FINE:
             return dict(stato="chiusa", rendimento=rendimento, motivo="fine seduta", ora=t)
     return dict(stato="aperta", rendimento=rendimento, ora=ultimo, obiettivo=obiettivo, soglia=soglia,
-                soglia_mobile=uscita.tipo == "trailing" and soglia >= entrata)
+                soglia_mobile=uscita.tipo == "trailing" and soglia is not None and soglia >= entrata)
 
 
 def simula(barre, i, fine, uscita=ATTUALE, lacuna=60):
