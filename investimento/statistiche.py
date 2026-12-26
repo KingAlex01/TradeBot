@@ -9,7 +9,7 @@ import statistics
 import time
 from collections import Counter
 
-from diario import REGOLA, soglia
+from diario import NOTA_CIECA, REGOLA, soglia
 from momentum import REGOLA_MOMENTUM
 from snapshot import decodifica
 import trend
@@ -307,6 +307,23 @@ def report(db):
     from portafogli import Portafogli
     t += [Portafogli(db).testo(time.time()), "", "="*60, "", Conto(db).testo(time.time()), "", "="*60, ""]
     t += report_slippage(db)
+    return "\n".join(t)
+
+
+def report_cieco(db):
+    """Report per la modalita' cieca: per regola solo conteggi di segnali e prove, nessun rendimento."""
+    t = ["STATISTICHE · modalità cieca"]
+    for regola in (REGOLA, "Notizia prima dell'apertura", "Eventi riconosciuti da Groq", REGOLA_MOMENTUM):
+        n, concluse, in_corso, avvisati = db.execute("""SELECT COUNT(*), COALESCE(SUM(entrata>0 AND uscita>0),0),
+            COALESCE(SUM(prova IN ('attesa','in corso') AND NOT (entrata>0 AND uscita>0)),0), COALESCE(SUM(avvisato),0)
+            FROM segnali WHERE regola=?""", (regola,)).fetchone()
+        if not n:
+            continue
+        t.append(f"«{regola}»: {n} segnali ({avvisati} avvisati) · {concluse} prove concluse · "
+                 f"{n-concluse-in_corso} incomplete o senza dati · {in_corso} in corso")
+    if len(t) == 1:
+        t.append("Nessun segnale registrato.")
+    t += ["Costi, latenze e qualità dei dati: /verifica", NOTA_CIECA]
     return "\n".join(t)
 
 

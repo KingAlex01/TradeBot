@@ -5,6 +5,8 @@
   quando tutto torna regolare.
 - Riepilogo serale nei giorni feriali alle 22:30 (dopo la chiusura USA).
 - Report settimanale delle statistiche il sabato alle 10:00.
+Con la modalita' cieca attiva (/cieca on) riepilogo serale, report settimanale e report mensile
+mostrano solo conteggi e qualita' dei dati: nessun rendimento, vincita o confronto tra conti e uscite.
 
 Gli invii programmati sono annotati nel database, cosi' un riavvio non li ripete.
 """
@@ -16,8 +18,9 @@ from datetime import datetime, time as orario_giorno
 
 from momentum import REGOLA_MOMENTUM
 from conto import Conto
+from diario import NOTA_CIECA, modalita_cieca
 from portafogli import Portafogli
-from statistiche import report
+from statistiche import report, report_cieco
 
 MINUTI_SENZA_SCANSIONE = 10
 SCANSIONI_FONTI = 5
@@ -64,8 +67,10 @@ def quota_errori(errori, letture):
     return len(errori)/totale if totale else 0.0
 
 
-def riepilogo_giorno(db, giorno, scansioni=None):
-    """Testo del riepilogo di una giornata (data ISO locale)."""
+def riepilogo_giorno(db, giorno, scansioni=None, cieca=None):
+    """Testo del riepilogo di una giornata (data ISO locale). cieca None: legge la preferenza nel database."""
+    if cieca is None:
+        cieca = modalita_cieca(db)
     righe = [f"Riepilogo del {datetime.fromisoformat(giorno).strftime('%d/%m/%Y')}"]
     if scansioni is not None:
         righe.append(f"Scansioni riuscite oggi (dall'ultimo avvio): {scansioni}")
@@ -76,7 +81,9 @@ def riepilogo_giorno(db, giorno, scansioni=None):
         righe.append(f"{nome}: {r[0]} segnali ({r[1]} avvisati)")
     concluse = db.execute("""SELECT simbolo, prova, uscita/entrata-1 AS lordo FROM segnali
         WHERE giorno=? AND entrata>0 AND uscita>0 ORDER BY segnale""", (giorno,)).fetchall()
-    if concluse:
+    if cieca:
+        righe.append(f"Prove concluse oggi: {len(concluse)}")
+    elif concluse:
         righe.append("Prove concluse: " + " · ".join(f'{c["simbolo"]} {c["lordo"]:+.2%} ({c["prova"]})'
                                                      for c in concluse))
     else:
@@ -86,19 +93,26 @@ def riepilogo_giorno(db, giorno, scansioni=None):
     righe.append(f"Notizie su titoli seguiti scartate per prezzo o volume: {scartati}")
     portafogli = Portafogli(db)
     oggi = portafogli.operazioni("avvisi", giorno, giorno)
-    if oggi:
+    if oggi and cieca:
+        righe.append("Portafogli virtuali oggi (segnali avvisati): " + portafogli.conteggi(oggi))
+    elif oggi:
         righe.append("Portafogli virtuali oggi (segnali avvisati):")
         righe += ["  " + x for x in portafogli.righe_totali(oggi)]
     conto = Conto(db)
-    righe.append("Conto unico (1000 € iniziali, si reinveste) · primi arrivati:")
-    righe += ["  " + x for x in conto.righe(metodo="primi")]
-    righe.append("Conto unico · selettivo:")
-    righe += ["  " + x for x in conto.righe(metodo="selettivo")]
-    righe.append("Conti di prova (stop largo, più giorni, metà conto, interessi, ETF):")
-    righe += ["  " + x for x in conto.righe(gruppo="prove")]
+    if cieca:
+        righe.append("Conto unico: " + conto.conteggi())
+    else:
+        righe.append("Conto unico (1000 € iniziali, si reinveste) · primi arrivati:")
+        righe += ["  " + x for x in conto.righe(metodo="primi")]
+        righe.append("Conto unico · selettivo:")
+        righe += ["  " + x for x in conto.righe(metodo="selettivo")]
+        righe.append("Conti di prova (stop largo, più giorni, metà conto, interessi, ETF):")
+        righe += ["  " + x for x in conto.righe(gruppo="prove")]
     aperta = db.execute("SELECT simbolo,acquisto,valuta FROM segnali WHERE manuale IN ('aperta','avviso uscita')").fetchone()
     if aperta:
         righe.append(f'Posizione registrata ancora aperta: {aperta["simbolo"]} a {aperta["acquisto"]:.4f} {aperta["valuta"]}')
+    if cieca:
+        righe.append(NOTA_CIECA)
     return "\n".join(righe)
 
 
@@ -147,7 +161,8 @@ class Sorveglianza:
         giorno_sett, ora_sett = SETTIMANALE
         if adesso.weekday() == giorno_sett and adesso.time() >= ora_sett and not self.gia_inviato("settimanale", settimana):
             self.segna("settimanale", settimana, ora)
-            messaggi.append("Report settimanale\n\n" + report(self.db))
+            cieca = modalita_cieca(self.db)
+            messaggi.append("Report settimanale\n\n" + (report_cieco(self.db) if cieca else report(self.db)))
         messaggi += self._flussi(m, ora)
         giorno_backup, ora_backup = BACKUP
         if adesso.weekday() == giorno_backup and adesso.time() >= ora_backup and not self.gia_inviato("backup", settimana):
@@ -157,8 +172,9 @@ class Sorveglianza:
         if adesso.day == 1 and adesso.time() >= MENSILE and not self.gia_inviato("mensile", mese):
             self.segna("mensile", mese, ora)
             anno, precedente = (adesso.year, adesso.month-1) if adesso.month > 1 else (adesso.year-1, 12)
-            messaggi.append(Portafogli(self.db).report_mensile(anno, precedente))
-            messaggi.append(Conto(self.db).report_mensile(anno, precedente))
+            cieca = modalita_cieca(self.db)
+            messaggi.append(Portafogli(self.db).report_mensile(anno, precedente, cieca=cieca))
+            messaggi.append(Conto(self.db).report_mensile(anno, precedente, cieca=cieca))
         return messaggi
 
     def _flussi(self, m, ora):

@@ -3,7 +3,9 @@
 Ripete il ciclo di monitor.pyw: scansione di prezzi e notizie circa ogni minuto, regola delle
 notizie, regola momentum, prove simulate, verifiche degli scenari, coda Telegram, analisi Groq,
 flusso dei prezzi in diretta e lettura IEX facoltativa. Le decisioni restano manuali: il motore
-non invia ordini a nessun broker.
+non invia ordini a nessun broker. Misure del piano 2027 in solo registro: prezzo realistico IEX
+(prezzo_realistico.py, letture in thread separati) e uscita Z (uscite.py); nessuna delle due cambia
+avvisi, prove o portafogli.
 """
 import logging
 import os
@@ -28,6 +30,9 @@ from classifica import REGOLA_GROQ
 from portafogli import Portafogli
 import qualita
 import punteggio
+import prezzo_realistico
+import registro_prove
+import uscite
 from conto import Conto
 from snapshot import aggiorna_barre
 from statistiche import aggiorna_controlli
@@ -74,6 +79,10 @@ class Motore:
         self.portafogli = Portafogli(db)
         self.conto = Conto(db)
         classifica.prepara(db)
+        uscite.prepara_z(db)
+        registro_prove.prepara(db)
+        # Le chiavi si leggono a ogni passo: valgono anche quelle inserite dopo l'avvio.
+        self.lettore = prezzo_realistico.Lettore(db, lambda: (self.key, self.secret))
         self.coda_groq = queue.Queue()
         self.classifica_attiva, self.prossima_classifica = False, 0
         self.invia_telegram = invia_telegram
@@ -160,6 +169,7 @@ class Motore:
             for messaggio in self.diario.aggiorna(self.prezzi, adesso, self.denaro):
                 self.avvisa(messaggio)
             self.aggiorna_portafogli(adesso)
+            self.aggiorna_prezzi_realistici(adesso)
             self.ricevi_classifiche(adesso)
             if self.invia_telegram:
                 self.spedisci_telegram()
@@ -421,6 +431,10 @@ class Motore:
             aggiorna_controlli(self.diario.db, adesso)
         except Exception:
             LOG.exception("aggiornamento di barre e controlli")
+        try:
+            uscite.aggiorna_z(self.diario.db, adesso, giornaliero)
+        except Exception:
+            LOG.exception("uscita Z")
 
     # ------------------------------------------------------------ prezzi in diretta e IEX
 
@@ -536,6 +550,11 @@ class Motore:
             chiusure = self.portafogli.aggiorna(self.prezzi, adesso, scambi)
             chiusure += self.conto.aggiorna(self.prezzi, adesso, scambi, self.ultimi_tick)
             self.conto.apri(adesso, self.prezzi, self.ultimi_tick)
+            if chiusure and self.diario.cieca():
+                # Modalita' cieca: chiusure dei portafogli e limiti dei conti restano nel log, senza Telegram.
+                for _, _, testo in chiusure:
+                    LOG.info("portafoglio (modalità cieca, non inviato) · %s", testo)
+                chiusure = []
             if chiusure:
                 with self.diario.db:
                     for segnale_id, operazione, testo in chiusure:
@@ -546,6 +565,13 @@ class Motore:
                             (segnale_id, f"Portafoglio {operazione}", adesso, adesso+6*3600, testo))
         except Exception:
             LOG.exception("portafogli virtuali")
+
+    def aggiorna_prezzi_realistici(self, adesso):
+        """Misura 3b: pianifica e scrive le letture IEX; la rete gira nei thread del lettore."""
+        try:
+            self.lettore.passo(adesso)
+        except Exception:
+            LOG.exception("prezzo realistico")
 
     # ------------------------------------------------------------ Telegram
 

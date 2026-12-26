@@ -38,15 +38,18 @@ in un solo strumento. Costo stimato: 0,05% di spread per lato, nessuna commissio
 
 Prezzi d'ingresso, uscite, controllo sugli scambi in diretta e costi sono quelli dei portafogli
 virtuali. I portafogli continuano a misurare ogni segnale con 1000 euro; il conto mostra cosa
-farebbe un capitale vero. Nessun ordine viene inviato.
+farebbe un capitale vero. Nessun ordine viene inviato. Con OPERA_IN_USD accesa (portafogli.py) le
+posizioni in USD non pagano il cambio: i dollari si considerano gia' sul conto multivaluta.
 """
 import io
 from dataclasses import dataclass
 from datetime import date, datetime
 
 import uscite
+from diario import NOTA_CIECA
 from momentum import REGOLA_MOMENTUM
-from portafogli import LACUNA, LETTERE, NOMI_BREVI, STRATEGIE, Portafogli, costi, seduta
+from portafogli import (FX_PER_LATO, LACUNA, LETTERE, NOMI_BREVI, STRATEGIE, Portafogli, costi, opera_in_usd,
+                        seduta)
 
 CAPITALE = 1000.0
 POSTI = 3
@@ -493,14 +496,37 @@ class Conto:
                         + (f' ({r["importo"]:.0f} €)' if r["stato"] == "aperta" else "")
                         for r in rr))
         t.append(f"ETF: {ETF} (Vanguard FTSE All-World, Xetra). Interessi sui contanti al {TASSO_CONTANTI:.1%} annuo.")
+        if opera_in_usd():
+            t.append(f"Costi: si opera in USD (OPERA_IN_USD), nessun cambio sui titoli in dollari; "
+                     f"{FX_PER_LATO:.2%} per lato sulle altre valute.")
         t.append("Simulazione: nessun ordine inviato, i prezzi eseguibili possono essere diversi.")
         return "\n".join(t)
 
-    def report_mensile(self, anno, mese):
-        """(testo, png) del mese indicato."""
+    def conteggi(self, da=None, a=None):
+        """Solo conteggi, per la modalita' cieca: niente valori, saldi, segnali saltati o confronti tra conti
+        (i saltati dipendono dai limiti giornalieri, quindi dai risultati)."""
+        sql, par = "SELECT COUNT(DISTINCT segnale_id) FROM conto_operazioni WHERE 1=1", []
+        if da:
+            sql += " AND giorno>=?"
+            par.append(da)
+        if a:
+            sql += " AND giorno<?"
+            par.append(a)
+        segnali = self.db.execute(sql, par).fetchone()[0]
+        aperte = self.db.execute("SELECT COUNT(*) FROM conto_operazioni WHERE stato='aperta'").fetchone()[0]
+        return f"{segnali} segnali valutati dai conti · {aperte} posizioni aperte ora (somma sui conti)"
+
+    def testo_cieco(self, ora):
+        return "\n".join(["CONTO UNICO · modalità cieca", self.conteggi(), NOTA_CIECA])
+
+    def report_mensile(self, anno, mese, cieca=False):
+        """(testo, png) del mese indicato. cieca: solo conteggi, nessun grafico."""
         da = f"{anno:04d}-{mese:02d}-01"
         a = f"{anno+(mese == 12):04d}-{(mese % 12)+1:02d}-01"
         t = [f"CONTO UNICO · mese {mese:02d}/{anno}"]
+        if cieca:
+            t += [self.conteggi(da, a).split(" · ")[0], NOTA_CIECA]
+            return "\n".join(t), None
         serie = {}
         for chiave in CONTI:
             storia = self.db.execute("SELECT giorno, valore FROM conto_storia WHERE conto=? AND giorno<? ORDER BY giorno",

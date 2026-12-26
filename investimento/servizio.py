@@ -30,7 +30,7 @@ from momentum import REGOLA_MOMENTUM
 from motore import BASE, Motore, percorso_db
 from segnali import numero
 from sorveglianza import Sorveglianza, riepilogo_giorno
-from statistiche import report
+from statistiche import report, report_cieco
 
 LOG = logging.getLogger("servizio")
 LIMITE_MESSAGGIO = 3900
@@ -51,6 +51,8 @@ AIUTO = """Comandi disponibili
 /notizie SIMBOLO · ultimi titoli sullo strumento, con tema e giudizio di Groq
 /momentum on|off · avvisi della regola momentum o solo registro
 /limite N · massimo di avvisi al giorno (0 = tutti)
+/verifica · campione di verifica 2027: avanzamento, slippage, costi, qualità dei dati, latenza
+/cieca on|off · modalità cieca: dashboard e messaggi automatici senza rendimenti né confronti
 I prezzi accettano la virgola. Il bot non invia ordini al broker."""
 
 
@@ -102,8 +104,12 @@ def testo_stato(m, adesso):
 
 def testo_segnali(m, adesso):
     oggi = datetime.fromtimestamp(adesso).date().isoformat()
+    cieca = m.diario.cieca()
+
+    def prova(r):
+        return "conclusa" if cieca and r["uscita"] is not None else r["prova"]
     righe = [f'#{r["id"]} {ora(r["segnale"])} {r["simbolo"]} · {"momentum" if r["regola"]==REGOLA_MOMENTUM else "notizia"}'
-             f' · {r["manuale"]} · prova {r["prova"]}'
+             f' · {r["manuale"]} · prova {prova(r)}'
              for r in m.diario.db.execute("SELECT * FROM segnali WHERE giorno=? ORDER BY segnale,id", (oggi,))]
     return "\n".join(righe) if righe else "Nessun segnale oggi."
 
@@ -168,18 +174,29 @@ def esegui_comando(m, testo, adesso=None):
         if comando == "/segnali":
             return testo_segnali(m, adesso)
         if comando == "/statistiche":
-            return report(db)
+            return report_cieco(db) if m.diario.cieca() else report(db)
         if comando in ("/grafico", "/notizie"):
             if not argomenti:
                 return f"Scrivi il simbolo, per esempio {comando} NVDA"
             simbolo = argomenti[0].upper()
             return comando_grafico(m, simbolo, adesso) if comando == "/grafico" else comando_notizie(m, simbolo, adesso)
         if comando == "/conto":
-            return m.conto.testo(adesso, m.prezzi)
+            return m.conto.testo_cieco(adesso) if m.diario.cieca() else m.conto.testo(adesso, m.prezzi)
         if comando == "/portafoglio":
-            return m.portafogli.testo(adesso)
+            return m.portafogli.testo_cieco(adesso) if m.diario.cieca() else m.portafogli.testo(adesso)
         if comando == "/riepilogo":
             return riepilogo_giorno(db, datetime.fromtimestamp(adesso).date().isoformat())
+        if comando == "/verifica":
+            return dashboard_telegram.testo_verifica(db, adesso)
+        if comando == "/cieca":
+            if not argomenti or argomenti[0].lower() not in ("on", "off"):
+                return ("Usa /cieca on oppure /cieca off. Ora la modalità cieca è "
+                        + ("attiva." if m.diario.cieca() else "spenta."))
+            m.diario.imposta_cieca(argomenti[0].lower() == "on")
+            if m.diario.cieca():
+                return ("Modalità cieca attiva: dashboard e messaggi automatici mostrano solo conteggi e qualità "
+                        "dei dati. Gli avvisi d'ingresso e d'uscita restano identici.")
+            return "Modalità cieca spenta: rendimenti e confronti di nuovo visibili."
         if comando == "/trend":
             if not argomenti:
                 return "Scrivi il simbolo, per esempio /trend NVDA"

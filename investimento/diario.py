@@ -8,6 +8,16 @@ from mercati import Notizia
 from momentum import FONTE as FONTE_MOMENTUM, REGOLA_MOMENTUM
 
 REGOLA = "Eventi annunciati"
+NOTA_CIECA = "Modalità cieca: rendimenti, vincite e confronti nascosti (/cieca off per mostrarli)."
+
+
+def modalita_cieca(db):
+    """True se la modalita' cieca e' attiva (preferenze_avvisi.cieca). False se la colonna non c'e' ancora."""
+    try:
+        r = db.execute("SELECT cieca FROM preferenze_avvisi WHERE id=1").fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return bool(r and r[0])
 
 
 class Diario:
@@ -48,6 +58,8 @@ class Diario:
             self.db.execute("INSERT OR IGNORE INTO preferenze_avvisi(id) VALUES(1)")
             if "momentum" not in [c[1] for c in self.db.execute("PRAGMA table_info(preferenze_avvisi)")]:
                 self.db.execute("ALTER TABLE preferenze_avvisi ADD COLUMN momentum INTEGER NOT NULL DEFAULT 0")
+            if "cieca" not in [c[1] for c in self.db.execute("PRAGMA table_info(preferenze_avvisi)")]:
+                self.db.execute("ALTER TABLE preferenze_avvisi ADD COLUMN cieca INTEGER NOT NULL DEFAULT 0")
             snapshot.prepara(self.db)
 
     def recente(self):
@@ -116,6 +128,14 @@ class Diario:
     def imposta_momentum(self, attivi):
         with self.db:
             self.db.execute("UPDATE preferenze_avvisi SET momentum=? WHERE id=1", (int(bool(attivi)),))
+
+    def cieca(self):
+        """Modalita' cieca: dashboard e messaggi automatici senza rendimenti, vincite ne' confronti."""
+        return modalita_cieca(self.db)
+
+    def imposta_cieca(self, attiva):
+        with self.db:
+            self.db.execute("UPDATE preferenze_avvisi SET cieca=? WHERE id=1", (int(bool(attiva)),))
 
     def registra_momentum(self, rottura, prezzi, ora, capitale=1000, costi=None, contesto=None):
         """Una sola rottura per strumento e giorno, e nessuna se lo strumento ha gia' un segnale

@@ -8,6 +8,10 @@ la dashboard chiama la stessa funzione esegui_comando, quindi non ci sono due ve
 Le azioni che cambiano il registro (ignorare un segnale, momentum, limite) chiedono conferma o
 mostrano subito il nuovo valore. Acquisti e vendite restano comandi scritti (/compra, /vendi),
 perche' richiedono il prezzo eseguito sul broker.
+
+«🧪 Verifica» mostra gli indicatori del campione di verifica 2027 (piano operativo, sezione 7): solo
+quantita' di processo, mai rendimenti. Con la modalita' cieca attiva le viste Conto, Portafogli,
+Statistiche e Riepilogo mostrano solo conteggi (la scelta e' in esegui_comando di servizio.py).
 """
 from datetime import datetime
 
@@ -21,6 +25,7 @@ VISTE = {
     "port": ("📁 Portafogli", "/portafoglio"),
     "stat": ("📈 Statistiche", "/statistiche"),
     "riep": ("🗒 Riepilogo", "/riepilogo"),
+    "verif": ("🧪 Verifica", "/verifica"),
 }
 
 
@@ -90,6 +95,7 @@ def home(m, adesso, esegui):
         [pulsante(*_voce("stato")), pulsante(*_voce("segnali"))],
         [pulsante(*_voce("conto")), pulsante(*_voce("port"))],
         [pulsante(*_voce("stat")), pulsante(*_voce("riep"))],
+        [pulsante(*_voce("verif"))],
         [pulsante("🔎 Titoli: trend, notizie, grafico", "simboli")],
         [pulsante("⚙️ Impostazioni", "imp"), pulsante("🔄 Aggiorna", "home")],
     ]
@@ -147,9 +153,11 @@ def vista_impostazioni(m, adesso):
     db = m.diario.db
     massimo = db.execute("SELECT massimo FROM preferenze_avvisi WHERE id=1").fetchone()[0]
     momentum = m.diario.momentum_avvisi()
+    cieca = m.diario.cieca()
     testo = ("Impostazioni\n\n"
              f"Momentum: {'avvisi attivi' if momentum else 'solo registro'}\n"
-             f"Avvisi al giorno: {massimo if massimo else 'tutti'}\n\n"
+             f"Avvisi al giorno: {massimo if massimo else 'tutti'}\n"
+             f"Modalità cieca: {'attiva (solo conteggi e qualità dei dati)' if cieca else 'spenta'}\n\n"
              "Le regole d'ingresso e d'uscita non si cambiano da qui.")
     bottoni = [
         [pulsante("Momentum: " + ("passa a solo registro" if momentum else "attiva gli avvisi"),
@@ -157,6 +165,7 @@ def vista_impostazioni(m, adesso):
         [pulsante("➖ Limite", "lim", max(0, (massimo or 0)-1) if massimo else 0),
          pulsante("Tutti", "lim", 0),
          pulsante("➕ Limite", "lim", (massimo or 0)+1)],
+        [pulsante("Modalità cieca: " + ("spegni" if cieca else "attiva"), "cie", "off" if cieca else "on")],
         [pulsante("⬅️ Menu", "home"), pulsante("🔄 Aggiorna", "imp")],
     ]
     return dict(testo=con_pie(testo, adesso), tastiera=tastiera(bottoni))
@@ -204,9 +213,66 @@ def gestisci(m, dati, adesso, esegui):
     if vista == "lim" and argomento.isdigit():
         esegui(m, f"/limite {argomento}", adesso)
         return vista_impostazioni(m, adesso)
+    if vista == "cie" and argomento in ("on", "off"):
+        esegui(m, f"/cieca {argomento}", adesso)
+        return vista_impostazioni(m, adesso)
     if vista == "imp":
         return vista_impostazioni(m, adesso)
     return home(m, adesso, esegui)
+
+
+# ------------------------------------------------------------ verifica 2027
+
+def _pct(x):
+    return f"{x:.0%}" if x is not None else "—"
+
+
+def testo_verifica(db, adesso):
+    """Indicatori 1, 4, 5, 6 e 8 della sezione 7 del piano; 2, 3 e 7 richiedono metodi non ancora
+    implementati (sequenza di confidenza, e-process, ritardo delle notizie) e restano «in raccolta»."""
+    import verifica_statistica as vs
+    x = vs.indicatori(db, adesso)
+    oggi = datetime.fromtimestamp(adesso).strftime("%d/%m")
+    t = [f"TradeBot · verifica 2027 · {oggi}" + ("" if x["verifica"] else " · campione di sviluppo")]
+    a = x.get("avanzamento")
+    if a is None:
+        t.append("1 Prove: dati non ancora disponibili")
+    else:
+        esclusi = a["non_eseguibile"]+a["uscita_assente"]+a["pochi_controlli"]
+        coda = f' · escluse {esclusi} · in lettura {a["in_attesa"]}'
+        if x["verifica"]:
+            fine = f' · fine ~{a["fine_prevista"]:%d/%m/%Y}' if a["fine_prevista"] else " · fine prevista: ritmo non ancora misurabile"
+            t.append(f'1 Prove {a["valide"]}/{a["n_max"]} ({a["valide"]/a["n_max"]:.0%}) · {a["sedute"]} sedute{fine}{coda}')
+        else:
+            inizio = datetime.fromisoformat(vs.INIZIO_VERIFICA).strftime("%d/%m/%Y")
+            t.append(f'1 Verifica dal {inizio} · sviluppo: {a["valide"]} prove valide su {a["sedute"]} sedute '
+                     f'(N_max {a["n_max"]}){coda}')
+    t.append("2 Diff. vs controllo: in raccolta")
+    t.append("3 e-value: in raccolta")
+    s = x.get("slippage")
+    t.append(f'4 Slippage reale: med {s["mediana"]:+.0f} bps (IQR {s["q1"]:+.0f}…{s["q3"]:+.0f}), n={s["n"]}' if s
+             else "4 Slippage reale: nessun acquisto registrato con prezzo realistico")
+    c = x.get("costo")
+    t.append(f'5 Costo stimato: {c["totale"]:.0f} bps (spread IEX {c["spread"]:.0f} + cambio {c["cambio"]:.0f}) '
+             f'· n={c["n"]} · estratti conto non importati' if c
+             else "5 Costo stimato: nessuna prova con ingresso e uscita realistici")
+    q = x.get("qualita")
+    if q:
+        t.append(f'6 Dati: fallback {_pct(q["barra"])} · non eseg. {_pct(q["non_eseguibile"])} · '
+                 f'barre manc. {_pct(q["minuti_mancanti"])} · letture IEX in attesa {q["in_attesa"]}, '
+                 f'in errore {q["in_errore"]} (ingressi misurati {q["ingressi"]})')
+    else:
+        t.append("6 Dati: non ancora disponibili")
+    t.append("7 Notizie: in raccolta")
+    lat = x.get("latenza")
+    if lat and lat["mediana"] is not None:
+        t.append(f'8 Tu: med {lat["mediana"]:.0f} s · entro 3 min {lat["entro_3_min"]:.0%} (avvisi {lat["avvisi"]})')
+    elif lat:
+        t.append(f'8 Tu: nessun acquisto registrato su {lat["avvisi"]} avvisi')
+    else:
+        t.append("8 Tu: nessun avviso consegnato")
+    t.append("Regole congelate. Nessuna decisione fino all'analisi a 100 prove.")
+    return "\n".join(t)
 
 
 COMANDI_MENU = [
@@ -217,5 +283,7 @@ COMANDI_MENU = [
     ("compra", "registra un acquisto: /compra PREZZO [numero]"),
     ("vendi", "registra la vendita: /vendi PREZZO"),
     ("statistiche", "riepilogo delle prove"),
+    ("verifica", "campione di verifica 2027: processo e qualità dei dati"),
+    ("cieca", "modalità cieca: /cieca on oppure /cieca off"),
     ("aiuto", "elenco dei comandi"),
 ]

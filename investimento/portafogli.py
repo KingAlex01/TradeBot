@@ -11,18 +11,25 @@ avvisi; il registro serve ad avere piu' dati.
 
 Costi stimati per operazione completa: spread di andata e ritorno (0,10%) e, per i titoli non in
 euro, 0,15% di cambio valuta per lato. Il cambio e' considerato costante durante la seduta.
+Con la variabile d'ambiente OPERA_IN_USD accesa (1, si, on, true) si considerano i dollari gia' sul
+conto multivaluta: nessun cambio per i titoli in USD (fx_per_lato = 0), resta per le altre valute.
+Il predefinito e' spento e lascia i costi come prima.
 Nessun ordine viene inviato: sono numeri, non soldi.
 """
 import io
+import os
 import statistics
+from collections import Counter
 from datetime import datetime
 
 import uscite
+from diario import NOTA_CIECA
 from snapshot import decodifica
 
 CAPITALE = 1000.0
 SPREAD = 0.001
-CAMBIO = 0.0015
+FX_PER_LATO = 0.0015      # cambio EUR/valuta per lato su Trading 212
+CAMBIO = FX_PER_LATO      # nome storico
 LACUNA = 180
 LETTERE = "ABCD"
 STRATEGIE = dict(zip(LETTERE, uscite.STRATEGIE))
@@ -39,8 +46,25 @@ def prepara(db):
             UNIQUE(segnale_id, strategia))""")
 
 
+def opera_in_usd():
+    """True se OPERA_IN_USD e' accesa: si compra e si vende in dollari gia' presenti sul conto."""
+    return os.environ.get("OPERA_IN_USD", "").strip().lower() in ("1", "si", "sì", "on", "true", "vero")
+
+
+def fx_per_lato(valuta):
+    """Costo di cambio per lato, in frazione: 0 per l'euro e, con OPERA_IN_USD, per il dollaro."""
+    if valuta == "EUR" or (valuta == "USD" and opera_in_usd()):
+        return 0.0
+    return FX_PER_LATO
+
+
+def costo_completo(valuta):
+    """Costo stimato di un'operazione completa (andata e ritorno), in frazione dell'importo."""
+    return SPREAD + 2*fx_per_lato(valuta)
+
+
 def costi(euro, valuta):
-    return euro*(SPREAD + (2*CAMBIO if valuta != "EUR" else 0))
+    return euro*costo_completo(valuta)
 
 
 def seduta(p):
@@ -148,6 +172,13 @@ class Portafogli:
             par.append(a)
         return self.db.execute(sql + " ORDER BY COALESCE(chiusa, aperta), id", par).fetchall()
 
+    @staticmethod
+    def conteggi(righe):
+        """Solo conteggi, per la modalita' cieca: nessun saldo, nessuna vincita, nessun confronto."""
+        stati = Counter(r["stato"] for r in righe)
+        return (f'{len({r["segnale_id"] for r in righe})} segnali · operazioni {stati["chiusa"]} chiuse, '
+                f'{stati["aperta"]} aperte, {stati["incompleta"]} incomplete (somma delle {len(LETTERE)} strategie)')
+
     def totali(self, righe):
         """Per strategia: conteggi e saldo netto delle operazioni chiuse."""
         out = {}
@@ -198,6 +229,16 @@ class Portafogli:
         t.append("\nSono operazioni simulate: il prezzo reale su Trading 212 può essere diverso.")
         return "\n".join(t)
 
+    def testo_cieco(self, ora):
+        """Come testo(), ma solo con i conteggi (modalita' cieca)."""
+        oggi = datetime.fromtimestamp(ora).date()
+        t = ["PORTAFOGLI VIRTUALI · modalità cieca"]
+        for titolo, da, a in (("Oggi", oggi.isoformat(), oggi.isoformat()),
+                              ("Mese corrente", oggi.replace(day=1).isoformat(), None), ("Dall'inizio", None, None)):
+            t.append(f"{titolo} · segnali avvisati: " + self.conteggi(self.operazioni("avvisi", da, a)))
+        t.append(NOTA_CIECA)
+        return "\n".join(t)
+
     # ------------------------------------------------------------ controllo e report mensile
 
     def controllo(self, r):
@@ -212,8 +253,9 @@ class Portafogli:
             return None
         return r["euro"]*statistics.fmean(rend) - costi(r["euro"], r["valuta"])
 
-    def report_mensile(self, anno, mese):
-        """(testo, png o None) del mese indicato, gruppo «avvisi», con confronto con ingressi a caso."""
+    def report_mensile(self, anno, mese, cieca=False):
+        """(testo, png o None) del mese indicato, gruppo «avvisi», con confronto con ingressi a caso.
+        cieca: solo conteggi, nessun saldo, nessun confronto e nessun grafico."""
         da = f"{anno:04d}-{mese:02d}-01"
         a = f"{anno+(mese == 12):04d}-{(mese % 12)+1:02d}-01"
         righe = [r for r in self.operazioni("avvisi", da) if r["giorno"] < a]
@@ -222,6 +264,10 @@ class Portafogli:
         t.append(f"Segnali avvisati con ingresso: {segnali}")
         if not righe:
             t.append("Nessuna operazione nel mese.")
+            return "\n".join(t), None
+        if cieca:
+            t.append("Operazioni: " + self.conteggi(righe))
+            t.append(NOTA_CIECA)
             return "\n".join(t), None
         for lettera in LETTERE:
             rr = [r for r in righe if r["strategia"] == lettera and r["stato"] == "chiusa"]
