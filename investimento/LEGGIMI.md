@@ -10,6 +10,7 @@ Il bot oggi gira su una VM **Google Cloud e2-micro** (regione us-central1, gratu
 
 | Comando | Effetto |
 |---|---|
+| `/menu` | **dashboard con i pulsanti**: un solo messaggio che si aggiorna sul posto, con stato, segnali (e «Ignora» con conferma), conti, portafogli, statistiche a pagine, riepilogo, trend/notizie/grafico dei titoli del giorno e impostazioni (momentum, limite di avvisi). Acquisti e vendite restano `/compra` e `/vendi`, perché serve il prezzo eseguito |
 | `/stato` | ultima scansione, flussi, posizione aperta e impostazioni |
 | `/segnali` | segnali di oggi con il loro numero |
 | `/compra 12,34 [numero]` | registra l'acquisto fatto sul broker, entro 3 minuti dal segnale |

@@ -23,6 +23,7 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import dashboard_telegram
 import trend
 from avvisi_telegram import ErroreTelegram, api, associa, orario
 from momentum import REGOLA_MOMENTUM
@@ -35,6 +36,7 @@ LOG = logging.getLogger("servizio")
 LIMITE_MESSAGGIO = 3900
 
 AIUTO = """Comandi disponibili
+/menu · dashboard con i pulsanti (stato, segnali, conti, titoli, impostazioni)
 /stato · scansione, flussi, posizione e impostazioni
 /segnali · segnali di oggi con il loro numero
 /compra PREZZO [numero] · registra l'acquisto fatto sul broker (entro 3 minuti dal segnale)
@@ -157,8 +159,10 @@ def esegui_comando(m, testo, adesso=None):
     argomenti = parti[1:]
     db = m.diario.db
     try:
-        if comando in ("/start", "/aiuto", "/help"):
+        if comando in ("/aiuto", "/help"):
             return AIUTO
+        if comando in ("/menu", "/dashboard", "/start"):
+            return dashboard_telegram.gestisci(m, "d|home||0", adesso, esegui_comando)
         if comando == "/stato":
             return testo_stato(m, adesso)
         if comando == "/segnali":
@@ -243,7 +247,7 @@ class Comandi:
             try:
                 # Attesa lunga di 8 secondi: la richiesta HTTP di api() scade a 10.
                 aggiornamenti = api(self.token, "getUpdates", offset=self.offset, timeout=8,
-                                    allowed_updates=["message"])
+                                    allowed_updates=["message", "callback_query"])
                 pausa = 2
             except ErroreTelegram as e:
                 LOG.warning("comandi Telegram · %s", e)
@@ -253,9 +257,57 @@ class Comandi:
                 continue
             for u in aggiornamenti:
                 self.offset = u["update_id"]+1
+                pulsante = u.get("callback_query")
+                if pulsante:
+                    self._pulsante(pulsante)
+                    continue
                 msg = u.get("message") or {}
                 if (msg.get("chat") or {}).get("id") == self.chat and msg.get("text"):
                     self.arrivati.put(msg["text"])
+
+    def _pulsante(self, cq):
+        """Pulsante della dashboard: conferma subito a Telegram (toglie l'attesa), poi passa al ciclo."""
+        msg = cq.get("message") or {}
+        if (msg.get("chat") or {}).get("id") != self.chat:
+            return
+        try:
+            api(self.token, "answerCallbackQuery", callback_query_id=cq["id"])
+        except ErroreTelegram as e:
+            LOG.debug("risposta al pulsante non inviata · %s", e)
+        self.arrivati.put(("pulsante", cq.get("data") or "", msg.get("message_id")))
+
+    def mostra(self, risposta, messaggio=None):
+        """Dashboard: modifica il messaggio del pulsante, oppure ne invia uno nuovo."""
+        def invia():
+            if risposta.get("foto"):
+                try:
+                    api(self.token, "sendPhoto", chat_id=self.chat, photo=risposta["foto"],
+                        caption=risposta.get("didascalia", "")[:1000])
+                except ErroreTelegram as e:
+                    LOG.warning("grafico Telegram non inviato · %s", e)
+            campi = dict(chat_id=self.chat, text=risposta["testo"][:4096], reply_markup=risposta["tastiera"],
+                         link_preview_options={"is_disabled": True})
+            try:
+                if messaggio:
+                    api(self.token, "editMessageText", message_id=messaggio, **campi)
+                else:
+                    api(self.token, "sendMessage", **campi)
+            except ErroreTelegram as e:
+                # Un messaggio troppo vecchio non si puo' modificare: si manda una dashboard nuova.
+                LOG.info("dashboard non modificata · %s", e)
+                if messaggio:
+                    try:
+                        api(self.token, "sendMessage", **campi)
+                    except ErroreTelegram as e2:
+                        LOG.warning("dashboard Telegram non inviata · %s", e2)
+        threading.Thread(target=invia, daemon=True).start()
+
+    def imposta_comandi(self):
+        try:
+            api(self.token, "setMyCommands",
+                commands=[{"command": c, "description": d} for c, d in dashboard_telegram.COMANDI_MENU])
+        except ErroreTelegram as e:
+            LOG.warning("elenco comandi Telegram non impostato · %s", e)
 
     def documento(self, nome, dati, didascalia=""):
         def invia():
@@ -272,6 +324,9 @@ class Comandi:
             elemento = dict(testo=elemento[0], foto=elemento[1])
         elif isinstance(elemento, str):
             elemento = dict(testo=elemento)
+        if elemento.get("tastiera"):
+            self.mostra(elemento)
+            return
         if elemento.get("documento"):
             nome, dati = elemento["documento"]
             self.documento(nome, dati, elemento.get("testo", ""))
@@ -402,7 +457,8 @@ def servi(db_path):
     if token and chat:
         comandi = Comandi(token, chat[0])
         comandi.avvia()
-        comandi.rispondi("Servizio avviato. /aiuto per i comandi.")
+        threading.Thread(target=comandi.imposta_comandi, daemon=True).start()
+        comandi.rispondi("Servizio avviato. /menu per la dashboard, /aiuto per i comandi.")
     else:
         LOG.warning("Telegram non configurato: imposta TELEGRAM_TOKEN ed esegui --collega")
     LOG.info("servizio avviato · database %s", db_path)
@@ -424,6 +480,14 @@ def servi(db_path):
                     testo = comandi.arrivati.get_nowait()
                 except queue.Empty:
                     break
+                if isinstance(testo, tuple):
+                    _, dati, messaggio = testo
+                    try:
+                        comandi.mostra(dashboard_telegram.gestisci(m, dati, time.time(), esegui_comando), messaggio)
+                    except Exception:
+                        LOG.exception("dashboard · %s", dati)
+                    LOG.info("pulsante · %s", dati)
+                    continue
                 risposta = esegui_comando(m, testo)
                 LOG.info("comando · %s", testo.split()[0] if testo.split() else "")
                 if risposta:

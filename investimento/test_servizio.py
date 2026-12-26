@@ -24,7 +24,8 @@ class ComandiTest(unittest.TestCase):
 
     def test_aiuto_e_sconosciuti(self):
         self.assertIn("/compra", self.comando("/aiuto"))
-        self.assertIn("/compra", self.comando("/start"))
+        self.assertIn("/menu", self.comando("/aiuto"))
+        self.assertIn("inline_keyboard", self.comando("/start")["tastiera"])
         self.assertTrue(self.comando("/boh").startswith("Comando sconosciuto"))
         self.assertIsNone(self.comando("ciao"))
         self.assertIsNone(self.comando("   "))
