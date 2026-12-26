@@ -68,30 +68,57 @@ STORICO = "https://data.alpaca.markets/v2/stocks/"
 TEMPO_ALPACA = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?$")
 
 
+SCHEMA_REALISTICO = """CREATE TABLE IF NOT EXISTS prezzo_realistico(
+    segnale_id INTEGER NOT NULL,
+    ruolo TEXT NOT NULL CHECK (ruolo IN ('segnale','controllo')),
+    lato TEXT NOT NULL CHECK (lato IN ('ingresso','uscita')),
+    uscita TEXT NOT NULL DEFAULT 'A',
+    t0 REAL NOT NULL, t_obiettivo REAL NOT NULL,
+    ts_quota REAL, eta_s REAL, denaro REAL, lettera REAL, spread_rel REAL,
+    prezzo REAL,
+    fonte TEXT CHECK (fonte IN ('ask','bid','ask_avanti','bid_avanti','barra_spread','non_eseguibile')),
+    chiusura_barra REAL,
+    flag TEXT NOT NULL DEFAULT '',
+    t_ingresso REAL, simbolo TEXT, giorno TEXT, letto REAL,
+    PRIMARY KEY (segnale_id, ruolo, lato, uscita, t0, t_ingresso))"""
+# Letture da fare: una riga per prezzo da misurare, anche dopo un riavvio.
+SCHEMA_ATTESE = """CREATE TABLE IF NOT EXISTS prezzo_attese(
+    segnale_id INTEGER NOT NULL, ruolo TEXT NOT NULL, lato TEXT NOT NULL, uscita TEXT NOT NULL,
+    t0 REAL NOT NULL, t_obiettivo REAL NOT NULL, t_ingresso REAL, simbolo TEXT NOT NULL,
+    giorno TEXT, fine REAL, simulato REAL, modo TEXT NOT NULL DEFAULT 'storico',
+    stato TEXT NOT NULL DEFAULT 'attesa', tentativi INTEGER NOT NULL DEFAULT 0,
+    prossimo REAL NOT NULL DEFAULT 0, errore TEXT, creato REAL,
+    PRIMARY KEY (segnale_id, ruolo, lato, uscita, t0, t_ingresso))"""
+CHIAVE = "segnale_id=? AND ruolo=? AND lato=? AND uscita=? AND t0=? AND t_ingresso IS ?"
+
+
+def chiave_di(a):
+    """Chiave di una lettura: piu' uscite di controllo possono scattare nello stesso istante (fine seduta),
+    quindi la riga d'ingresso a cui appartengono (t_ingresso) fa parte della chiave."""
+    return (a["segnale_id"], a["ruolo"], a["lato"], a["uscita"], a["t0"], a["t_ingresso"])
+
+
+def _ricrea(db, tabella, schema):
+    """Versione del 26/12/2026 mattina: chiave senza t_ingresso, che scartava le uscite di controllo con lo
+    stesso istante d'innesco. Si ricrea la tabella con la chiave nuova e si copiano le righe. True se ricreata."""
+    chiave = [c[1] for c in sorted(db.execute(f"PRAGMA table_info({tabella})"), key=lambda c: c[5]) if c[5]]
+    if not chiave or "t_ingresso" in chiave:
+        return False
+    db.execute(f"ALTER TABLE {tabella} RENAME TO {tabella}_precedente")
+    db.execute(schema)
+    colonne = ",".join(c[1] for c in db.execute(f"PRAGMA table_info({tabella}_precedente)"))
+    db.execute(f"INSERT OR IGNORE INTO {tabella}({colonne}) SELECT {colonne} FROM {tabella}_precedente")
+    db.execute(f"DROP TABLE {tabella}_precedente")
+    return True
+
+
 def prepara(db):
     with db:
-        db.execute("""CREATE TABLE IF NOT EXISTS prezzo_realistico(
-            segnale_id INTEGER NOT NULL,
-            ruolo TEXT NOT NULL CHECK (ruolo IN ('segnale','controllo')),
-            lato TEXT NOT NULL CHECK (lato IN ('ingresso','uscita')),
-            uscita TEXT NOT NULL DEFAULT 'A',
-            t0 REAL NOT NULL, t_obiettivo REAL NOT NULL,
-            ts_quota REAL, eta_s REAL, denaro REAL, lettera REAL, spread_rel REAL,
-            prezzo REAL,
-            fonte TEXT CHECK (fonte IN ('ask','bid','ask_avanti','bid_avanti','barra_spread','non_eseguibile')),
-            chiusura_barra REAL,
-            flag TEXT NOT NULL DEFAULT '',
-            t_ingresso REAL, simbolo TEXT, giorno TEXT, letto REAL,
-            PRIMARY KEY (segnale_id, ruolo, lato, uscita, t0))""")
+        db.execute(SCHEMA_REALISTICO)
+        db.execute(SCHEMA_ATTESE)
+        ricreate = _ricrea(db, "prezzo_realistico", SCHEMA_REALISTICO)
+        ricreate = _ricrea(db, "prezzo_attese", SCHEMA_ATTESE) or ricreate
         db.execute("CREATE INDEX IF NOT EXISTS ix_pr_fonte ON prezzo_realistico(fonte)")
-        # Letture da fare: una riga per prezzo da misurare, anche dopo un riavvio.
-        db.execute("""CREATE TABLE IF NOT EXISTS prezzo_attese(
-            segnale_id INTEGER NOT NULL, ruolo TEXT NOT NULL, lato TEXT NOT NULL, uscita TEXT NOT NULL,
-            t0 REAL NOT NULL, t_obiettivo REAL NOT NULL, t_ingresso REAL, simbolo TEXT NOT NULL,
-            giorno TEXT, fine REAL, simulato REAL, modo TEXT NOT NULL DEFAULT 'storico',
-            stato TEXT NOT NULL DEFAULT 'attesa', tentativi INTEGER NOT NULL DEFAULT 0,
-            prossimo REAL NOT NULL DEFAULT 0, errore TEXT, creato REAL,
-            PRIMARY KEY (segnale_id, ruolo, lato, uscita, t0))""")
         db.execute("CREATE INDEX IF NOT EXISTS ix_attese_stato ON prezzo_attese(stato, modo, t_obiettivo)")
         # Quote IEX lette (diretta e storico), per lo spread mediano e le decisioni in diretta.
         db.execute("""CREATE TABLE IF NOT EXISTS quote_iex(
@@ -100,6 +127,19 @@ def prepara(db):
         # Segnali di cui e' gia' stato pianificato il controllo (anche quando non ha ingressi).
         db.execute("""CREATE TABLE IF NOT EXISTS prezzo_pianificati(
             segnale_id INTEGER PRIMARY KEY, controlli INTEGER, creato REAL)""")
+        if ricreate:
+            # Si ripianificano i controlli: le uscite scartate rientrano, le righe gia' presenti restano.
+            db.execute("DELETE FROM prezzo_pianificati")
+
+
+def aggiungi_attese(db, righe, ora):
+    """Letture storiche pianificate da altre misure (overnight). righe: dict con segnale_id, ruolo, lato,
+    uscita, t0, t_ingresso, simulato, simbolo, giorno, fine (fine della seduta di t0)."""
+    with db:
+        db.executemany("""INSERT OR IGNORE INTO prezzo_attese(segnale_id,ruolo,lato,uscita,t0,t_obiettivo,t_ingresso,
+            simulato,simbolo,giorno,fine,modo,creato) VALUES(?,?,?,?,?,?,?,?,?,?,?,'storico',?)""",
+            [(r["segnale_id"], r["ruolo"], r["lato"], r["uscita"], r["t0"], r["t0"]+ATTESA, r["t_ingresso"],
+              r["simulato"], r["simbolo"], r["giorno"], r["fine"], ora) for r in righe])
 
 
 # ------------------------------------------------------------ regole della quota
@@ -353,8 +393,7 @@ class Lettore:
     # ---------------------------------------------------------- scrittura
 
     def _attesa(self, chiave):
-        return self.db.execute("""SELECT * FROM prezzo_attese WHERE segnale_id=? AND ruolo=? AND lato=? AND uscita=?
-            AND t0=?""", chiave).fetchone()
+        return self.db.execute(f"SELECT * FROM prezzo_attese WHERE {CHIAVE}", chiave).fetchone()
 
     def _scrivi(self, a, esito, ora, flag=""):
         simulato = a["simulato"]
@@ -370,7 +409,7 @@ class Lettore:
                  esito["eta_s"], esito["denaro"], esito["lettera"], esito["spread_rel"], esito["prezzo"], esito["fonte"],
                  simulato, flag, a["t_ingresso"], a["simbolo"], a["giorno"], ora))
             self.db.execute("""UPDATE prezzo_attese SET stato='fatta', errore=NULL WHERE segnale_id=? AND ruolo=?
-                AND lato=? AND uscita=? AND t0=?""", tuple(a)[:5])
+                AND lato=? AND uscita=? AND t0=? AND t_ingresso IS ?""", chiave_di(a))
 
     def _salva_quote(self, simbolo, quote):
         righe = [(simbolo, ts, denaro, lettera) for ts, denaro, lettera in quote
@@ -415,7 +454,7 @@ class Lettore:
             tentativi = a["tentativi"]+1
             with self.db:
                 self.db.execute("""UPDATE prezzo_attese SET tentativi=?, prossimo=?, errore=?, stato=? WHERE
-                    segnale_id=? AND ruolo=? AND lato=? AND uscita=? AND t0=?""",
+                    segnale_id=? AND ruolo=? AND lato=? AND uscita=? AND t0=? AND t_ingresso IS ?""",
                     (tentativi, ora+60*tentativi, errore, "errore" if tentativi >= TENTATIVI else "attesa", *chiave))
             self.stato = "storico IEX non disponibile · " + errore
             return
@@ -427,7 +466,7 @@ class Lettore:
             # Le barre della seduta non sono ancora salvate per intero: si riprova piu' tardi.
             with self.db:
                 self.db.execute("""UPDATE prezzo_attese SET prossimo=? WHERE segnale_id=? AND ruolo=? AND lato=?
-                    AND uscita=? AND t0=?""", (ora+600, *chiave))
+                    AND uscita=? AND t0=? AND t_ingresso IS ?""", (ora+600, *chiave))
             return
         self._scrivi(a, esito, ora, "storico" + ("" if barra is not None or esito["fonte"] != "non_eseguibile"
                                                   else ",senza_barre"))
@@ -452,7 +491,7 @@ class Lettore:
             if esito["fonte"] in ("barra_spread", "non_eseguibile"):
                 with self.db:
                     self.db.execute("""UPDATE prezzo_attese SET modo='storico', errore='diretta senza quote valide'
-                        WHERE segnale_id=? AND ruolo=? AND lato=? AND uscita=? AND t0=?""", tuple(a)[:5])
+                        WHERE segnale_id=? AND ruolo=? AND lato=? AND uscita=? AND t0=? AND t_ingresso IS ?""", chiave_di(a))
             else:
                 self._scrivi(a, esito, ora, "diretta")
 
@@ -483,7 +522,7 @@ class Lettore:
     def avvia_storico(self, ora, key, secret):
         if self.storico_attivo:
             return
-        righe = self.db.execute("""SELECT segnale_id, ruolo, lato, uscita, t0, t_obiettivo, simbolo FROM prezzo_attese
+        righe = self.db.execute("""SELECT segnale_id, ruolo, lato, uscita, t0, t_ingresso, t_obiettivo, simbolo FROM prezzo_attese
             WHERE stato='attesa' AND modo='storico' AND t_obiettivo<=? AND prossimo<=?
             ORDER BY t_obiettivo LIMIT ?""", (ora-AVANTI-RITARDO_STORICO, ora, LOTTO_STORICO)).fetchall()
         if not righe:

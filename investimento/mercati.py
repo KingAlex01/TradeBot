@@ -6,7 +6,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 from functools import lru_cache
 from email.utils import parsedate_to_datetime
@@ -100,6 +100,9 @@ class Notizia:
     originale: str = ""
     ora_originale: float | None = None
     ticker: tuple = ()  # simboli citati: «(NASDAQ: XYZ)», «$XYZ» o dichiarati dal feed
+    # Testo del feed ripulito dall'HTML (classificazione v2). Escluso dai confronti: due riprese della stessa
+    # notizia restano uguali come prima anche con testi diversi.
+    corpo: str = field(default="", compare=False, repr=False)
 
 
 # «(NASDAQ: NVDA)», «NYSE: F», «(BIT: ENI)» e cashtag «$NVDA».
@@ -232,7 +235,39 @@ def approfondisci(n):
     return replace(n,originale=originale,ora_originale=ts if ts and ts<=n.quando else None)
 
 
+MASSIMO_CORPO = 4000
+
+
+class TestoPagina(HTMLParser):
+    """Solo il testo visibile di un frammento HTML (niente script e stili)."""
+    def __init__(self):
+        super().__init__()
+        self.parti, self.salta = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.salta += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.salta:
+            self.salta -= 1
+
+    def handle_data(self, data):
+        if not self.salta:
+            self.parti.append(data)
+
+
+def testo_notizia(html, massimo=MASSIMO_CORPO):
+    """Testo semplice da HTML o testo del feed, spazi compattati e tagliato a `massimo` caratteri."""
+    p = TestoPagina()
+    p.feed(html or "")
+    p.close()
+    return re.sub(r"\s+", " ", " ".join(p.parti)).strip()[:massimo]
+
+
 def provenienza(n, corpo="", diretta_ufficiale=False):
+    if corpo and not n.corpo:
+        n = replace(n, corpo=testo_notizia(corpo))
     if documento_ufficiale(n.url):
         return replace(n,originale=n.url,ora_originale=n.quando if diretta_ufficiale else None)
     parser = LinkDocumenti()
@@ -282,7 +317,8 @@ def notizie(nome, url):
             continue
         if titolo and link.startswith(("https://","http://")):
             sommario = (item.findtext(ns+"summary") or "") + " " + (item.findtext(ns+"content") or "")
-            out.append(provenienza(Notizia(titolo,link,data,nome,nome,ticker=ticker_citati(titolo,sommario)),
+            out.append(provenienza(Notizia(titolo,link,data,nome,nome,ticker=ticker_citati(titolo,sommario),
+                                           corpo=testo_notizia(sommario)),
                                    diretta_ufficiale=ufficiale and bool(pubblicata)))
     for item in root.findall(".//item"):
         try:

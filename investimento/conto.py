@@ -33,6 +33,17 @@ identici, cosi' il confronto non si rompe). Usano i segnali dei «primi arrivati
 - J · A + ETF settimana per settimana: come I, ma ricompra l'ETF solo il primo giorno di borsa
   della settimana; i contanti tornati dalle posizioni restano fermi fino al lunedi' dopo;
 - ETF fermo: 1000 € nell'ETF e basta, il riferimento da battere.
+Conto di prova K, aggiunto il 26/12/2026 e partito da 1000 € al primo avvio successivo: stessi segnali
+e stessa uscita A dei «primi arrivati», ma il primo ingresso usa tutto il conto; ogni nuovo segnale
+riceve valore del conto / (posizioni aperte + 1), pagato con i contanti e poi vendendo parte delle
+posizioni sopra quella quota (massimo 3 posizioni); quando una posizione si chiude, i contanti vanno
+subito sulla posizione aperta piu' recente (non a conto fermo, non negli ultimi 15 minuti, non senza un
+prezzo di al massimo 5 minuti). Obiettivo e soglia restano quelli del primo ingresso. K paga il costo a
+ogni acquisto e vendita (meta' del costo dell'operazione completa per lato, sull'importo mosso).
+Versioni «notte» in ombra, aggiunte il 26/12/2026: ogni conto tranne F (gia' su piu' giorni) e l'ETF fermo ha
+una copia con gli stessi segnali e la stessa gestione del capitale, ma l'uscita e' alla chiusura della seduta
+successiva, senza obiettivo e senza stop (chiave «A notte», «A sel notte», «K notte»...). I limiti giornalieri
+fermano i nuovi ingressi ma non chiudono le posizioni, come per F. I conti originali non cambiano.
 L'ETF e' Vanguard FTSE All-World UCITS ad accumulazione su Xetra (VWCE.DE, in euro): tutto il mondo
 in un solo strumento. Costo stimato: 0,05% di spread per lato, nessuna commissione su Trading 212.
 
@@ -42,14 +53,15 @@ farebbe un capitale vero. Nessun ordine viene inviato. Con OPERA_IN_USD accesa (
 posizioni in USD non pagano il cambio: i dollari si considerano gia' sul conto multivaluta.
 """
 import io
+import math
 from dataclasses import dataclass
 from datetime import date, datetime
 
 import uscite
 from diario import NOTA_CIECA
 from momentum import REGOLA_MOMENTUM
-from portafogli import (FX_PER_LATO, LACUNA, LETTERE, NOMI_BREVI, STRATEGIE, Portafogli, costi, opera_in_usd,
-                        seduta)
+from portafogli import (FX_PER_LATO, LACUNA, LETTERE, NOMI_BREVI, STRATEGIE, Portafogli, costi, costo_completo,
+                        opera_in_usd, seduta)
 
 CAPITALE = 1000.0
 POSTI = 3
@@ -62,8 +74,11 @@ SPREAD_ETF = 0.0005          # per lato
 TASSO_CONTANTI = 0.025       # annuo sui contanti fermi: Trading 212 paga circa 2,5–2,8%, da verificare nell'app
 GIORNI_SENZA_DATI = 5        # posizione su piu' giorni senza prezzi per tanto: chiusa all'ultimo prezzo noto
 INIZIO_PROVE = "24/12/2026"
+ETA_PREZZO = 300             # conto K: prezzo massimo 5 minuti per comprare o vendere una parte
+MARGINE_RABBOCCO = 900       # conto K: niente rabbocchi negli ultimi 15 minuti della seduta
 
 STOP_LARGO = uscite.Uscita("+5% / −2,5%", "fissa", 0.05, 0.025)
+NOTTE = uscite.Uscita("chiusura della seduta successiva, senza stop", "notte", 0.0, 1.0, attivazione=math.inf)
 PIU_GIORNI = uscite.Uscita("trailing su più giorni (−3%, insegue a 3% dopo +3%)", "trailing", 0.0, 0.03,
                            attivazione=0.03, distanza=0.03)
 
@@ -80,6 +95,8 @@ class Profilo:
     parcheggio: str = ""      # "", "interessi", "etf giorno", "etf settimana", "etf fermo"
     colore: str = "#204b84"
     tratto: str = "-"
+    divide: bool = False      # conto K: tutto sulla prima posizione, poi divide e rabbocca
+    notte: bool = False       # versione in ombra: esce alla chiusura della seduta successiva
 
 
 COLORI = dict(zip(LETTERE, ("#204b84", "#b5651d", "#2e7d32", "#7b3f99")))
@@ -100,11 +117,21 @@ for _p in (
             colore="#ad1457", tratto=":"),
     Profilo("J", "J · A + ETF settimana per settimana", uscite.ATTUALE, "prove", parcheggio="etf settimana",
             colore="#283593", tratto=":"),
+    Profilo("K", "K · tutto sulla prima, poi divide (dal 26/12/2026)", uscite.ATTUALE, "prove", divide=True,
+            colore="#ef6c00", tratto=":"),
     Profilo("ETF", "ETF fermo (VWCE, riferimento)", uscite.ATTUALE, "prove", parcheggio="etf fermo",
             colore="#000000", tratto="-"),
 ):
     PROFILI[_p.chiave] = _p
-del _l, _p
+# Versioni «notte» in ombra, subito dopo il conto d'origine (stesso gruppo, quindi riga sotto nei testi).
+_ombre = {}
+for _k, _p in PROFILI.items():
+    _ombre[_k] = _p
+    if _p.sedute == 1 and _p.parcheggio != "etf fermo":
+        _ombre[f"{_k} notte"] = Profilo(f"{_k} notte", f"{_p.nome} · notte", NOTTE, _p.gruppo, _p.selettivo,
+                                        _p.posti, 2, _p.parcheggio, _p.colore, "-.", _p.divide, True)
+PROFILI = _ombre
+del _l, _p, _k, _ombre
 CONTI = tuple(PROFILI)
 
 
@@ -126,7 +153,8 @@ def prepara(db):
         for tabella, colonne in (("conto_stato", ("etf REAL DEFAULT 0", "etf_prezzo REAL", "etf_acquisto TEXT",
                                                   "interessi REAL DEFAULT 0")),
                                  ("conto_operazioni", ("massimo REAL", "ultimo REAL", "ultima_barra REAL",
-                                                       "sedute INTEGER", "fine_corrente REAL"))):
+                                                       "sedute INTEGER", "fine_corrente REAL", "quantita REAL",
+                                                       "investito REAL", "incassato REAL", "costi_parziali REAL"))):
             presenti = {r[1] for r in db.execute(f"PRAGMA table_info({tabella})")}
             for c in colonne:
                 if c.split()[0] not in presenti:
@@ -137,6 +165,11 @@ def prepara(db):
 
 def prezzo_corrente(r, prezzi, tick=None):
     """Ultimo prezzo noto della posizione: scambio in diretta se piu' recente dell'ultima barra."""
+    return prezzo_con_ora(r, prezzi, tick)[0]
+
+
+def prezzo_con_ora(r, prezzi, tick=None):
+    """(prezzo, istante) di prezzo_corrente; (None, 0) se non c'e' un prezzo della seduta della posizione."""
     p = prezzi.get(r["simbolo"])
     prezzo, quando = None, 0
     if p and p.fine == r["fine"] and p.valuta == r["valuta"]:
@@ -144,8 +177,8 @@ def prezzo_corrente(r, prezzi, tick=None):
         if barre:
             prezzo, quando = barre[-1][1], barre[-1][0]+60
     if tick and tick.tempo > quando and tick.valuta in ("", r["valuta"]) and tick.tempo >= r["aperta"]+60:
-        prezzo = tick.prezzo
-    return prezzo
+        prezzo, quando = tick.prezzo, tick.tempo
+    return prezzo, quando
 
 
 def prezzo_lungo(r, prezzi, tick=None):
@@ -210,6 +243,8 @@ class Conto:
         return totale
 
     def _chiudi(self, r, ora, lordo, motivo, quando=None):
+        if r["quantita"] is not None:
+            return self._chiudi_diviso(r, ora, lordo, motivo, quando)
         spese = costi(r["importo"], r["valuta"])
         netto = r["importo"]*lordo - spese
         self.db.execute("""UPDATE conto_operazioni SET stato='chiusa', chiusa=?, prezzo_out=?, motivo=?, lordo=?,
@@ -218,6 +253,59 @@ class Conto:
         self.db.execute("UPDATE conto_stato SET cassa=cassa+?, aggiornato=? WHERE conto=?",
                         (r["importo"]*(1+lordo) - spese, ora, r["conto"]))
         return netto
+
+    # ------------------------------------------------------------ conto K
+    # Una riga per posizione. importo = quantita x prezzo d'ingresso, cosi' valore(), obiettivo e soglia
+    # restano quelli del primo ingresso; investito, incassato e costi_parziali contano gli euro mossi.
+
+    def _chiudi_diviso(self, r, ora, lordo, motivo, quando=None):
+        lato = costo_completo(r["valuta"])/2
+        valore = r["importo"]*(1+lordo)
+        incassato = r["incassato"]+valore*(1-lato)
+        spese = r["costi_parziali"]+valore*lato
+        netto = incassato-r["investito"]
+        self.db.execute("""UPDATE conto_operazioni SET stato='chiusa', chiusa=?, prezzo_out=?, motivo=?, lordo=?,
+            costi_eur=?, netto_eur=?, incassato=?, costi_parziali=?, aggiornata=? WHERE id=?""",
+            (quando or ora, r["prezzo_in"]*(1+lordo), motivo, lordo, spese, netto, incassato, spese, ora, r["id"]))
+        self.db.execute("UPDATE conto_stato SET cassa=cassa+?, aggiornato=? WHERE conto=?",
+                        (valore*(1-lato), ora, r["conto"]))
+        return netto
+
+    def _muovi(self, r, euro, prezzo, ora):
+        """Compra (euro > 0, dai contanti) o vende (euro < 0, ai contanti) una parte della posizione al prezzo."""
+        lato = costo_completo(r["valuta"])/2
+        if euro > 0:
+            quantita, investito, incassato, cassa = r["quantita"]+euro*(1-lato)/prezzo, euro, 0.0, -euro
+        else:
+            quantita, investito, incassato, cassa = r["quantita"]+euro/prezzo, 0.0, -euro*(1-lato), -euro*(1-lato)
+        self.db.execute("""UPDATE conto_operazioni SET quantita=?, importo=?, investito=investito+?,
+            incassato=incassato+?, costi_parziali=costi_parziali+?, aggiornata=? WHERE id=?""",
+            (quantita, quantita*r["prezzo_in"], investito, incassato, abs(euro)*lato, ora, r["id"]))
+        self.db.execute("UPDATE conto_stato SET cassa=cassa+? WHERE conto=?", (cassa, r["conto"]))
+
+    def _libera(self, aperte, quota, serve, prezzi, ora, tick):
+        """Vende la parte delle posizioni aperte sopra la quota finche' i contanti bastano per la nuova."""
+        for r in aperte:
+            if serve < IMPORTO_MINIMO:
+                return
+            prezzo, quando = prezzo_con_ora(r, prezzi, tick.get(r["simbolo"]))
+            if not prezzo or ora-quando > ETA_PREZZO:
+                continue
+            lato = costo_completo(r["valuta"])/2
+            euro = min(r["importo"]*prezzo/r["prezzo_in"]-quota, serve/(1-lato))
+            if euro >= IMPORTO_MINIMO:
+                self._muovi(r, -euro, prezzo, ora)
+                serve -= euro*(1-lato)
+
+    def _rabbocca(self, chiave, prezzi, ora, tick):
+        """I contanti liberati vanno tutti sulla posizione aperta piu' recente."""
+        s, aperte = self.stato(chiave), self.aperte(chiave)
+        if s["fermo"] or not aperte or s["cassa"] < IMPORTO_MINIMO:
+            return
+        r = aperte[-1]
+        prezzo, quando = prezzo_con_ora(r, prezzi, tick.get(r["simbolo"]))
+        if prezzo and ora-quando <= ETA_PREZZO and ora < r["fine"]-MARGINE_RABBOCCO:
+            self._muovi(r, s["cassa"], prezzo, ora)
 
     def _nuovo_giorno(self, chiave, ora, prezzi, tick):
         giorno = datetime.fromtimestamp(ora).date().isoformat()
@@ -288,6 +376,8 @@ class Conto:
                         self._avanza(r, prof, prezzi, ora, scambi.get(r["simbolo"], ()))
                 if prof.parcheggio != "etf fermo":
                     eventi += self._limiti(chiave, giorno, prezzi, ora, tick)
+                if prof.divide:
+                    self._rabbocca(chiave, prezzi, ora, tick)
                 self._parcheggia(chiave, prezzi, ora, giorno)
                 self.db.execute("INSERT OR REPLACE INTO conto_storia VALUES(?,?,?)",
                                 (chiave, giorno, self.valore(chiave, prezzi, tick)))
@@ -421,7 +511,13 @@ class Conto:
         elif len(aperte) >= prof.posti:
             motivo = f"{prof.posti} posizioni già aperte"
         else:
-            quota = self.valore(chiave, prezzi, tick)/prof.posti
+            if prof.divide:
+                quota = self.valore(chiave, prezzi, tick)/(len(aperte)+1)
+                if stato["cassa"] < quota:
+                    self._libera(aperte, quota, quota-stato["cassa"], prezzi, ora, tick)
+                    stato = self.stato(chiave)
+            else:
+                quota = self.valore(chiave, prezzi, tick)/prof.posti
             if stato["cassa"] < quota and prof.parcheggio.startswith("etf"):
                 self._vendi_etf(chiave, quota-stato["cassa"], prezzi, ora)
                 stato = self.stato(chiave)
@@ -434,6 +530,12 @@ class Conto:
              0.0 if motivo else importo, "saltata" if motivo else "aperta", motivo, ora))
         if not motivo:
             self.db.execute("UPDATE conto_stato SET cassa=cassa-? WHERE conto=?", (importo, chiave))
+            if prof.divide:
+                lato = costo_completo(s["valuta"])/2
+                netto = importo*(1-lato)
+                self.db.execute("""UPDATE conto_operazioni SET importo=?, quantita=?, investito=?, incassato=0,
+                    costi_parziali=? WHERE conto=? AND segnale_id=?""",
+                    (netto, netto/s["entrata"], importo, importo*lato, chiave, s["id"]))
 
     # ------------------------------------------------------------ testi e report
 
@@ -460,7 +562,7 @@ class Conto:
             if gruppo and prof.gruppo != gruppo:
                 continue
             x = self.riepilogo(chiave, da, a, prezzi)
-            nome = prof.nome if prof.gruppo == "prove" else NOMI_BREVI[chiave.split()[0]]
+            nome = prof.nome if prof.gruppo == "prove" else NOMI_BREVI[chiave.split()[0]] + (" · notte" if prof.notte else "")
             riga = f'{nome}: valore {x["valore"]:.2f} € ({x["valore"]/CAPITALE-1:+.2%} dall\'inizio)'
             if prof.parcheggio != "etf fermo":
                 riga += (f' · {x["chiuse"]} chiuse ({x["vinte"]} in utile, {x["netto"]:+.2f} €) · {x["aperte"]} aperte · '

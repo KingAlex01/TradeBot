@@ -4,8 +4,9 @@ Ripete il ciclo di monitor.pyw: scansione di prezzi e notizie circa ogni minuto,
 notizie, regola momentum, prove simulate, verifiche degli scenari, coda Telegram, analisi Groq,
 flusso dei prezzi in diretta e lettura IEX facoltativa. Le decisioni restano manuali: il motore
 non invia ordini a nessun broker. Misure del piano 2027 in solo registro: prezzo realistico IEX
-(prezzo_realistico.py, letture in thread separati) e uscita Z (uscite.py); nessuna delle due cambia
-avvisi, prove o portafogli.
+(prezzo_realistico.py, letture in thread separati), uscita Z (uscite.py) e overnight (notte.py, che tiene
+nella scansione i titoli fino alla seduta successiva); classificazione LLM v2 sul testo completo
+(classifica_v2.py, in un thread, modello diverso dalla v1); nessuna cambia avvisi, prove o portafogli.
 """
 import logging
 import os
@@ -26,10 +27,12 @@ from mercati import (Strumento, collega_originali, esamina, evento_societario, g
 from momentum import REGOLA_MOMENTUM, esamina_momentum
 from apertura import REGOLA_APERTURA, esamina_apertura
 import classifica
+import classifica_v2
 from classifica import REGOLA_GROQ
 from portafogli import Portafogli
 import qualita
 import punteggio
+import notte
 import prezzo_realistico
 import registro_prove
 import uscite
@@ -79,12 +82,15 @@ class Motore:
         self.portafogli = Portafogli(db)
         self.conto = Conto(db)
         classifica.prepara(db)
+        classifica_v2.prepara(db)
         uscite.prepara_z(db)
+        notte.prepara(db)
         registro_prove.prepara(db)
         # Le chiavi si leggono a ogni passo: valgono anche quelle inserite dopo l'avvio.
         self.lettore = prezzo_realistico.Lettore(db, lambda: (self.key, self.secret))
         self.coda_groq = queue.Queue()
         self.classifica_attiva, self.prossima_classifica = False, 0
+        self.coda_v2, self.v2_attiva, self.prossimo_v2, self.prossimo_recupero = queue.Queue(), False, 0, 0
         self.invia_telegram = invia_telegram
         self.versione = 0
         self.notizie, self.letture = [], {}
@@ -171,6 +177,7 @@ class Motore:
             self.aggiorna_portafogli(adesso)
             self.aggiorna_prezzi_realistici(adesso)
             self.ricevi_classifiche(adesso)
+            self.aggiorna_v2(adesso)
             if self.invia_telegram:
                 self.spedisci_telegram()
             self.groq.aggiorna(self.quotazione_ai)
@@ -187,6 +194,7 @@ class Motore:
             UNION SELECT s.simbolo FROM verifiche_scenari v JOIN segnali s ON s.id=v.segnale_id
             WHERE v.esito IS NULL
             UNION SELECT simbolo FROM conto_operazioni WHERE stato='aperta'
+            UNION SELECT simbolo FROM notte_seguiti WHERE stato='attesa'
             UNION SELECT simbolo FROM barre_giorno WHERE chiuso=0 AND fine>?""", (adesso-900,))]
         rinnova = adesso-self.ultimo_elenco >= INTERVALLO_UNIVERSO
         attivi = sorted(s for s, scadenza in self.dinamici.items() if scadenza > adesso)
@@ -319,6 +327,7 @@ class Motore:
                     self.groq.aggiungi(r, "ingresso", candidato[3], self.prezzi[simbolo], adesso)
         if notificati:
             self.avvisa("Nuovi segnali · " + ", ".join(notificati))
+        self.accoda_v2(candidati, scartati, adesso)
         return notificati
 
     # ------------------------------------------------------------ classificazione Groq
@@ -365,6 +374,57 @@ class Motore:
         classifica.salva(self.diario.db, elementi, risultati, adesso)
         positivi = sum(1 for r in risultati if r["evento"] and r["direzione"] == "positiva")
         LOG.info("classificazione Groq · %d titoli, %d eventi positivi", len(elementi), positivi)
+
+    # ------------------------------------------------------------ classificazione v2 (solo registro)
+
+    def nomi_societa(self, simbolo):
+        s = next((x for x in self.lista if x.simbolo == simbolo), None)
+        return [x for x in (s.nome, s.alias) if x and x != simbolo] if s else []
+
+    def accoda_v2(self, candidati, scartati, adesso):
+        """Mette in coda per la v2 i candidati e gli scartati di questa valutazione. Errori solo nel log."""
+        try:
+            elementi = [(c[3], c[2], self.nomi_societa(c[2]), "candidato") for c in candidati]
+            elementi += [(x["notizia"], x["simbolo"], self.nomi_societa(x["simbolo"]), "scartato") for x in scartati or ()]
+            if elementi:
+                classifica_v2.accoda(self.diario.db, elementi, adesso)
+        except Exception:
+            LOG.exception("coda della classificazione v2")
+
+    def aggiorna_v2(self, adesso):
+        """Riceve il risultato della v2 e avvia la voce successiva: una alla volta, una ogni 20 secondi."""
+        try:
+            try:
+                r, esito = self.coda_v2.get_nowait()
+                self.v2_attiva = False
+                classifica_v2.salva(self.diario.db, r, esito, adesso)
+                if esito["errore"]:
+                    LOG.warning("classificazione v2 · %s · %s", r["simbolo"], esito["errore"])
+            except queue.Empty:
+                pass
+            if adesso >= self.prossimo_recupero:
+                self.prossimo_recupero = adesso+600
+                classifica_v2.recupera(self.diario.db, adesso, self.nomi_societa)
+            chiave = self.groq.chiave
+            if self.v2_attiva or not chiave or adesso < self.prossimo_v2:
+                return
+            r = classifica_v2.prossimo(self.diario.db, adesso)
+            if not r:
+                return
+            r = dict(r)
+            self.v2_attiva, self.prossimo_v2 = True, adesso+classifica_v2.INTERVALLO
+            key, secret = self.key, self.secret
+
+            def esegui():
+                try:
+                    esito = classifica_v2.lavora(r, chiave, key, secret)
+                except Exception as e:   # anche un errore imprevisto deve liberare la coda
+                    esito = dict(chiamate=0, fonte_testo="", testo="", titolo="", risultato=None,
+                                 errore=f"errore interno: {type(e).__name__}", attesa=600)
+                self.coda_v2.put((r, esito))
+            threading.Thread(target=esegui, daemon=True).start()
+        except Exception:
+            LOG.exception("classificazione v2")
 
     def assegna_punteggio(self, candidato, regola, lettura, adesso):
         """Calcola e salva il punteggio del segnale appena registrato (per il conto selettivo)."""
@@ -427,6 +487,11 @@ class Motore:
 
     def misure(self, adesso):
         try:
+            notte.registra(self.diario.db, adesso)
+            notte.segui(self.diario.db, self.prezzi, adesso)
+        except Exception:
+            LOG.exception("overnight: titoli seguiti")
+        try:
             aggiorna_barre(self.diario.db, self.prezzi, adesso)
             aggiorna_controlli(self.diario.db, adesso)
         except Exception:
@@ -435,6 +500,10 @@ class Motore:
             uscite.aggiorna_z(self.diario.db, adesso, giornaliero)
         except Exception:
             LOG.exception("uscita Z")
+        try:
+            notte.aggiorna(self.diario.db, adesso)
+        except Exception:
+            LOG.exception("uscita overnight")
 
     # ------------------------------------------------------------ prezzi in diretta e IEX
 

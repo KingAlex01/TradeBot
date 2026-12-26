@@ -8,6 +8,7 @@ monitor ne fa una al minuto, piu' una al giorno per la tabella CIK -> ticker.
 Ogni deposito diventa una Notizia con un titolo in inglese costruito dagli Item dichiarati, cosi'
 che le stesse regole dei titoli (evento societario o rischio) valgano anche qui. Il link e' il
 documento ufficiale su sec.gov e l'orario e' quello di accettazione del deposito.
+testo_deposito() legge, solo su richiesta (classificazione v2), il comunicato EX-99 o il documento 8-K.
 """
 import json
 import os
@@ -15,9 +16,10 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from html.parser import HTMLParser
 from urllib.request import Request, urlopen
 
-from mercati import Notizia
+from mercati import Notizia, testo_notizia
 
 URL_8K = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&company=&dateb="
           "&owner=include&start=0&count=100&output=atom")
@@ -121,3 +123,55 @@ def notizie_sec():
     if not notizie:
         raise ValueError("Nessun deposito 8-K leggibile")
     return notizie
+
+
+class IndiceDeposito(HTMLParser):
+    """Righe della tabella dei documenti di un indice EDGAR: celle (Seq, Description, Document, Type, Size)
+    e link del documento."""
+    def __init__(self):
+        super().__init__()
+        self.righe, self._riga, self._cella = [], None, None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self._riga = {"celle": [], "link": None}
+        elif tag in ("td", "th") and self._riga is not None:
+            self._cella = []
+        elif tag == "a" and self._riga is not None and self._riga["link"] is None:
+            href = dict(attrs).get("href") or ""
+            if href.startswith(("/Archives/", "/ix?doc=/Archives/")):
+                self._riga["link"] = href.replace("/ix?doc=", "", 1)
+
+    def handle_data(self, data):
+        if self._cella is not None:
+            self._cella.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cella is not None and self._riga is not None:
+            self._riga["celle"].append("".join(self._cella).strip())
+            self._cella = None
+        elif tag == "tr" and self._riga is not None:
+            self.righe.append(self._riga)
+            self._riga = None
+
+
+def documento_deposito(indice_html):
+    """Percorso del comunicato (EX-99.x) o, in mancanza, del documento principale 8-K. None se assente."""
+    p = IndiceDeposito()
+    p.feed(indice_html)
+    documenti = [(r["celle"][3].upper() if len(r["celle"]) > 3 else "", r["link"]) for r in p.righe if r["link"]]
+    for prefisso in ("EX-99", "8-K"):
+        for tipo, link in documenti:
+            if tipo.startswith(prefisso) and not link.lower().endswith((".txt", ".xml", ".jpg", ".gif", ".png")):
+                return link
+    return None
+
+
+def testo_deposito(link, leggi=scarica_sec):
+    """Testo del comunicato di un deposito 8-K dal link dell'indice su sec.gov. Stringa vuota se manca."""
+    if not link.startswith("https://www.sec.gov/Archives/"):
+        raise ValueError("Link SEC non valido")
+    documento = documento_deposito(leggi(link).decode("utf-8", errors="replace"))
+    if not documento:
+        return ""
+    return testo_notizia(leggi("https://www.sec.gov" + documento).decode("utf-8", errors="replace"))

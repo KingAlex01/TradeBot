@@ -12,6 +12,7 @@ perche' richiedono il prezzo eseguito sul broker.
 «🧪 Verifica» mostra gli indicatori del campione di verifica 2027 (piano operativo, sezione 7): solo
 quantita' di processo, mai rendimenti. Con la modalita' cieca attiva le viste Conto, Portafogli,
 Statistiche e Riepilogo mostrano solo conteggi (la scelta e' in esegui_comando di servizio.py).
+«📊 Pagina» manda la dashboard come file HTML (pagina.py), con le stesse regole della modalita' cieca.
 """
 from datetime import datetime
 
@@ -26,6 +27,7 @@ VISTE = {
     "stat": ("📈 Statistiche", "/statistiche"),
     "riep": ("🗒 Riepilogo", "/riepilogo"),
     "verif": ("🧪 Verifica", "/verifica"),
+    "llm": ("🤖 LLM v2", "/llm"),
 }
 
 
@@ -95,7 +97,7 @@ def home(m, adesso, esegui):
         [pulsante(*_voce("stato")), pulsante(*_voce("segnali"))],
         [pulsante(*_voce("conto")), pulsante(*_voce("port"))],
         [pulsante(*_voce("stat")), pulsante(*_voce("riep"))],
-        [pulsante(*_voce("verif"))],
+        [pulsante(*_voce("verif")), pulsante(*_voce("llm")), pulsante("📊 Pagina", "pag")],
         [pulsante("🔎 Titoli: trend, notizie, grafico", "simboli")],
         [pulsante("⚙️ Impostazioni", "imp"), pulsante("🔄 Aggiorna", "home")],
     ]
@@ -218,6 +220,12 @@ def gestisci(m, dati, adesso, esegui):
         return vista_impostazioni(m, adesso)
     if vista == "imp":
         return vista_impostazioni(m, adesso)
+    if vista == "pag":
+        r = home(m, adesso, esegui)
+        pagina = esegui(m, "/pagina", adesso)
+        if isinstance(pagina, dict) and pagina.get("documento"):
+            r.update(documento=pagina["documento"], testo="📊 Pagina HTML inviata qui sotto.\n\n" + r["testo"])
+        return r
     return home(m, adesso, esegui)
 
 
@@ -285,5 +293,7 @@ COMANDI_MENU = [
     ("statistiche", "riepilogo delle prove"),
     ("verifica", "campione di verifica 2027: processo e qualità dei dati"),
     ("cieca", "modalità cieca: /cieca on oppure /cieca off"),
+    ("llm", "classificazione v2 sul testo completo"),
+    ("pagina", "dashboard in una pagina HTML con grafici"),
     ("aiuto", "elenco dei comandi"),
 ]

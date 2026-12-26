@@ -6,7 +6,7 @@ from avvisi_telegram import prepara as prepara_telegram
 from conto import CAPITALE, ETF, SPREAD_ETF, SOGLIA_SELETTIVO, TASSO_CONTANTI, Conto
 from diario import Diario
 from mercati import Prezzi
-from portafogli import costi
+from portafogli import costi, costo_completo
 
 INIZIO = int(datetime(2026, 12, 16, 15, 30).timestamp())
 INIZIO -= INIZIO % 60
@@ -101,8 +101,9 @@ class ContoTest(unittest.TestCase):
         for s in ("AAA", "BBB", "CCC"):
             self.quote(s, [100.0]*31 + [103.0, 104.5, 104.9])   # +4,9%: ogni posizione resta sotto il +5% della regola A
         eventi = self.conto.aggiorna(self.prezzi, INIZIO+34*60)
-        # Tre posizioni da un terzo a +4,9% non bastano al +5% del conto: niente stop.
-        self.assertEqual(eventi, [])
+        # Tre posizioni da un terzo a +4,9% non bastano al +5% del conto: niente stop. Il conto K e' escluso:
+        # in questo test divide quando le quote valgono gia' 103 e compra all'ingresso simulato di 100.
+        self.assertEqual([e for e in eventi if not e[1].startswith("conto K ")], [])
         tick = {"AAA": type("T", (), dict(tempo=INIZIO+34*60+10, prezzo=130.0, valuta="USD"))()}
         eventi = self.conto.aggiorna(self.prezzi, INIZIO+34*60+20, tick=tick)
         self.assertTrue(any("obiettivo giornaliero" in e[2] for e in eventi if e[1].startswith("conto A ")))
@@ -251,6 +252,132 @@ class ProveTest(ContoTest):
         esito = uscite.percorri(barre, 3, FINE, uscite.VOLATILITA)
         self.assertEqual(esito["stato"], "aperta")
         self.assertIsNotNone(esito["soglia"])
+
+
+class DivideTest(ContoTest):
+    """Conto di prova K: tutto sulla prima posizione, poi divide; i contanti liberati vanno sulla piu' recente."""
+    LATO = costo_completo("USD")/2
+
+    def k(self):
+        return self.operazioni("K")
+
+    def test_tutto_sulla_prima(self):
+        self.segnale("AAA")
+        self.quote("AAA", [100.0]*40)
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        a = self.k()["AAA"]
+        self.assertEqual(a["stato"], "aperta")
+        self.assertAlmostEqual(a["investito"], CAPITALE)
+        self.assertAlmostEqual(a["importo"], CAPITALE*(1-self.LATO))
+        self.assertAlmostEqual(a["costi_parziali"], CAPITALE*self.LATO)
+        self.assertAlmostEqual(self.conto.stato("K")["cassa"], 0.0)
+        self.assertAlmostEqual(self.operazioni("A")["AAA"]["importo"], CAPITALE/3)   # A non cambia
+        self.assertIsNone(self.operazioni("A")["AAA"]["quantita"])
+
+    def test_divide_al_secondo_segnale(self):
+        self.segnale("AAA")
+        self.quote("AAA", [100.0]*40)
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        self.segnale("BBB", minuto=32)
+        self.quote("BBB", [100.0]*40)
+        self.conto.apri(INIZIO+33*60, self.prezzi)
+        k, valore = self.k(), CAPITALE*(1-self.LATO)
+        venduto = valore/2
+        self.assertAlmostEqual(k["AAA"]["importo"], valore-venduto)
+        self.assertAlmostEqual(k["AAA"]["incassato"], venduto*(1-self.LATO))
+        self.assertAlmostEqual(k["BBB"]["investito"], venduto*(1-self.LATO))
+        self.assertAlmostEqual(k["BBB"]["importo"], venduto*(1-self.LATO)**2)
+        self.assertAlmostEqual(self.conto.stato("K")["cassa"], 0.0)
+        self.assertAlmostEqual(self.conto.valore("K", self.prezzi),
+                               CAPITALE-sum(r["costi_parziali"] for r in k.values()))
+
+    def test_terzo_divide_e_quarto_saltato(self):
+        for s in ("AAA", "BBB", "CCC", "DDD"):
+            self.segnale(s)
+            self.quote(s, [100.0]*40)
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        k = self.k()
+        self.assertEqual(sum(r["stato"] == "aperta" for r in k.values()), 3)
+        self.assertEqual(sorted(r["motivo"] for r in k.values() if r["stato"] == "saltata"), ["3 posizioni già aperte"])
+        aperte = [r["importo"] for r in k.values() if r["stato"] == "aperta"]
+        self.assertLess(max(aperte)-min(aperte), 0.01*CAPITALE)   # tre parti quasi uguali, a meno dei costi
+
+    def test_rabbocco_sulla_piu_recente(self):
+        self.segnale("AAA")
+        self.segnale("BBB", minuto=32)
+        for s in ("AAA", "BBB"):
+            self.quote(s, [100.0]*34)
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        self.conto.apri(INIZIO+33*60, self.prezzi)
+        prima = self.k()
+        self.quote("AAA", [100.0]*34 + [101, 102, 103, 105.2])   # obiettivo della regola A
+        self.quote("BBB", [100.0]*40)
+        self.conto.aggiorna(self.prezzi, INIZIO+38*60)
+        k = self.k()
+        self.assertEqual((k["AAA"]["stato"], k["AAA"]["motivo"]), ("chiusa", "obiettivo"))
+        incasso = prima["AAA"]["importo"]*1.052*(1-self.LATO)
+        self.assertAlmostEqual(k["AAA"]["netto_eur"], prima["AAA"]["incassato"]+incasso-CAPITALE)
+        self.assertAlmostEqual(k["BBB"]["investito"], prima["BBB"]["investito"]+incasso)
+        self.assertAlmostEqual(self.conto.stato("K")["cassa"], 0.0)
+        self.assertEqual(self.operazioni("A")["AAA"]["stato"], "chiusa")
+        self.assertAlmostEqual(self.conto.stato("A")["cassa"],
+                               CAPITALE*2/3 - (CAPITALE*2/3)/2 + (CAPITALE/3)*1.052 - costi(CAPITALE/3, "USD"))
+
+    def test_niente_rabbocco_a_conto_fermo_o_a_fine_seduta(self):
+        self.segnale("AAA")
+        self.segnale("BBB", minuto=32)
+        for s in ("AAA", "BBB"):
+            self.quote(s, [100.0]*34)
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        self.conto.apri(INIZIO+33*60, self.prezzi)
+        with self.db:
+            self.db.execute("UPDATE conto_stato SET fermo='prova' WHERE conto='K'")
+        self.quote("AAA", [100.0]*34 + [101, 102, 103, 105.2])
+        self.quote("BBB", [100.0]*40)
+        self.conto.aggiorna(self.prezzi, INIZIO+38*60)
+        cassa = self.conto.stato("K")["cassa"]
+        self.assertGreater(cassa, 400)
+        with self.db:
+            self.db.execute("UPDATE conto_stato SET fermo=NULL WHERE conto='K'")
+            self.conto._rabbocca("K", self.prezzi, FINE-600, {})            # ultimi 15 minuti
+        self.assertAlmostEqual(self.conto.stato("K")["cassa"], cassa)
+        with self.db:
+            self.conto._rabbocca("K", self.prezzi, INIZIO+60*60, {})        # prezzo vecchio di 20 minuti
+        self.assertAlmostEqual(self.conto.stato("K")["cassa"], cassa)
+        self.assertIn("K · tutto sulla prima", self.conto.testo(INIZIO+38*60, self.prezzi))
+
+
+class NotteTest(ContoTest):
+    """Versioni «notte» in ombra: stessi ingressi, uscita alla chiusura della seduta successiva, senza stop."""
+
+    def test_ombre_e_conti_originali(self):
+        from conto import CONTI, PROFILI
+        self.assertEqual(CONTI[CONTI.index("A")+1], "A notte")
+        self.assertNotIn("F notte", PROFILI)
+        self.assertNotIn("ETF notte", PROFILI)
+        self.assertTrue(PROFILI["K notte"].divide)
+        self.assertEqual(PROFILI["A sel notte"].gruppo, "selettivo")
+        self.assertEqual((PROFILI["A"].sedute, PROFILI["A notte"].sedute), (1, 2))
+
+    def test_tiene_la_notte_senza_stop(self):
+        self.segnale("AAA")
+        self.quote("AAA", [100.0]*31 + [99.5, 97.0])           # A esce alla soglia, la notte no
+        self.conto.apri(INIZIO+31*60, self.prezzi)
+        self.assertAlmostEqual(self.operazioni("A notte")["AAA"]["importo"], CAPITALE/3)
+        self.conto.aggiorna(self.prezzi, INIZIO+34*60)
+        self.assertEqual(self.operazioni("A")["AAA"]["motivo"], "soglia")
+        self.assertEqual(self.operazioni("A notte")["AAA"]["stato"], "aperta")
+        self.quote("AAA", [100.0]*31 + [99.5, 97.0] + [97.0]*357)   # fine seduta: resta aperta
+        self.conto.aggiorna(self.prezzi, FINE)
+        self.assertEqual(self.operazioni("A notte")["AAA"]["stato"], "aperta")
+        domani = INIZIO+86400
+        self.prezzi["AAA"] = Prezzi("USD", domani, FINE+86400, 0, [(domani+i*60, 103.0, 1000) for i in range(390)], 97)
+        self.conto.aggiorna(self.prezzi, FINE+86400)
+        n = self.operazioni("A notte")["AAA"]
+        self.assertEqual((n["stato"], n["motivo"]), ("chiusa", "fine delle 2 sedute"))
+        self.assertAlmostEqual(n["lordo"], 0.03)
+        self.assertAlmostEqual(n["netto_eur"], CAPITALE/3*0.03-costi(CAPITALE/3, "USD"))
+        self.assertIn("A · +5% / −1% · notte", self.conto.testo(FINE+86400, self.prezzi))
 
 
 class PunteggioTest(unittest.TestCase):

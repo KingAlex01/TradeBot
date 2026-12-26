@@ -53,6 +53,8 @@ AIUTO = """Comandi disponibili
 /limite N · massimo di avvisi al giorno (0 = tutti)
 /verifica · campione di verifica 2027: avanzamento, slippage, costi, qualità dei dati, latenza
 /cieca on|off · modalità cieca: dashboard e messaggi automatici senza rendimenti né confronti
+/llm · classificazione v2 sul testo completo: stato e confronto con la v1 (solo registro)
+/pagina · dashboard in una pagina HTML con grafici, mandata come file da aprire nel browser
 I prezzi accettano la virgola. Il bot non invia ordini al broker."""
 
 
@@ -188,6 +190,14 @@ def esegui_comando(m, testo, adesso=None):
             return riepilogo_giorno(db, datetime.fromtimestamp(adesso).date().isoformat())
         if comando == "/verifica":
             return dashboard_telegram.testo_verifica(db, adesso)
+        if comando == "/llm":
+            import classifica_v2
+            return classifica_v2.testo(db, adesso, m.diario.cieca())
+        if comando == "/pagina":
+            import pagina
+            dati = pagina.genera(db, adesso, m.diario.cieca(), testo_stato(m, adesso).splitlines())
+            nome = f"tradebot-{datetime.fromtimestamp(adesso):%Y-%m-%d-%H%M}.html"
+            return dict(testo="Dashboard TradeBot: apri il file nel browser.", documento=(nome, dati))
         if comando == "/cieca":
             if not argomenti or argomenti[0].lower() not in ("on", "off"):
                 return ("Usa /cieca on oppure /cieca off. Ora la modalità cieca è "
@@ -317,6 +327,13 @@ class Comandi:
                         api(self.token, "sendMessage", **campi)
                     except ErroreTelegram as e2:
                         LOG.warning("dashboard Telegram non inviata · %s", e2)
+            if risposta.get("documento"):
+                nome, dati = risposta["documento"]
+                try:
+                    api(self.token, "sendDocument", chat_id=self.chat, document=dati, filename=nome,
+                        caption="Dashboard TradeBot: apri il file nel browser.")
+                except ErroreTelegram as e:
+                    LOG.warning("pagina della dashboard non inviata · %s", e)
         threading.Thread(target=invia, daemon=True).start()
 
     def imposta_comandi(self):

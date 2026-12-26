@@ -86,10 +86,11 @@ dove t = n prove valide / N_max.
 
 | Famiglia | Ipotesi | Statistica | Correzione |
 |---|---|---|---|
-| S1 – Uscite | Per ogni uscita k ∈ {A, B, C, D, E, F, Z}: media di d_i(k) > 0 | Differenza appaiata con il controllo con la stessa uscita | Romano-Wolf StepM, FWER 0,05, bootstrap stazionario per seduta; Holm come verifica |
-| S1b – Uscite contro A | «La migliore tra B, C, D, E, F, Z batte A» | r_i(k) − r_i(A) sugli stessi ingressi | Hansen SPA (versione consistente), α = 0,05 |
+| S1 – Uscite | Per ogni uscita k ∈ {A, B, C, D, E, F, Z, N0, N15}: media di d_i(k) > 0. N0 e N15 = uscita alla chiusura della seduta NYSE successiva, senza stop, con ingresso al segnale (N0) o a +15 minuti (N15) | Differenza appaiata con il controllo con la stessa uscita (per N15 il controllo di N0) | Romano-Wolf StepM, FWER 0,05, bootstrap stazionario per seduta; Holm come verifica |
+| S1b – Uscite contro A | «La migliore tra B, C, D, E, F, Z, N0, N15 batte A» | r_i(k) − r_i(A) sugli stessi ingressi | Hansen SPA (versione consistente), α = 0,05 |
 | S2 – Selezione | Il conto selettivo (punteggio ≥ 65) batte «primi arrivati» con uscita A | Risultato giornaliero appaiato per seduta | Test singolo a una coda, α = 0,05; riportare anche rendimento per operazione e capitale fermo |
 | S3 – Conti G–J | G, H, I, J contro ETF fermo (VWCE) | Rendimento giornaliero appaiato conto − ETF | Holm sui 4 confronti; dichiarati in anticipo **solo descrittivi** (orizzonte insufficiente) |
+| S3b – Conti K e «notte» | Conto K (tutto sulla prima, poi divide) e versioni «notte» in ombra di ogni conto, contro il conto d'origine | Rendimento giornaliero appaiato | **Solo descrittivi**, nessuna correzione: aggiunti il 26/12/2026, prima del congelamento |
 | S4 – Esplorative | Griglia di soglie, freschezza delle notizie, prompt v2, autocorrelazione, filtri di contesto | Varie | Benjamini-Hochberg FDR q = 0,10; Deflated Sharpe Ratio sulla configurazione migliore; risultato = **ipotesi da verificare su un campione nuovo** |
 
 ## P9. Esiti possibili e cosa conta come «nessuna conclusione»

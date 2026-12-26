@@ -221,6 +221,11 @@ class Portafogli:
         if registro:
             t.append("\nMese corrente · solo registro (non avvisati, per avere più dati)")
             t += ["  " + x for x in self.righe_totali(registro)]
+        from notte import righe_testo   # qui per evitare l'import circolare (notte usa costo_completo)
+        overnight = righe_testo(self.db)
+        if overnight:
+            t.append("\nOvernight per segnale (esce alla chiusura della seduta dopo, senza stop; tutte le regole)")
+            t += ["  " + x for x in overnight]
         aperte = self.db.execute("""SELECT simbolo, strategia, lordo FROM portafoglio
             WHERE stato='aperta' AND gruppo='avvisi' ORDER BY aperta""").fetchall()
         if aperte:

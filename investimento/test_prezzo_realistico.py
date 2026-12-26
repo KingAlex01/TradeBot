@@ -213,7 +213,12 @@ class LettoreTest(unittest.TestCase):
         legati = self.db.execute("""SELECT COUNT(*) FROM prezzo_realistico u JOIN prezzo_realistico i
             ON i.segnale_id=u.segnale_id AND i.ruolo='controllo' AND i.lato='ingresso' AND i.t0=u.t_ingresso
             WHERE u.segnale_id=? AND u.ruolo='controllo' AND u.lato='uscita' AND u.uscita='A'""", (sid,)).fetchone()[0]
-        self.assertGreater(legati, 0)
+        pianificate = self.db.execute("""SELECT COUNT(*) FROM prezzo_attese WHERE segnale_id=? AND ruolo='controllo'
+            AND lato='uscita' AND uscita='A'""", (sid,)).fetchone()[0]
+        chiuse = sum(uscite.percorri([b for b in barre(prezzi)], i, FINE, uscite.ATTUALE, 60)["stato"] == "chiusa"
+                     for i in pr.ingressi_controllo(barre(prezzi), INIZIO, FINE, t0-60, t0-20))
+        self.assertEqual(pianificate, chiuse)     # anche le uscite con lo stesso innesco (fine seduta)
+        self.assertEqual(legati, chiuse)
         self.assertTrue(self.riga(sid, lato="uscita", uscita="Z"))
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM prezzo_attese WHERE stato='attesa'").fetchone()[0], 0)
 
@@ -224,6 +229,32 @@ class LettoreTest(unittest.TestCase):
         l.passo(INIZIO+3600+106)
         self.assertEqual((self.diretta, self.storico), ([], []))
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM prezzo_attese").fetchone()[0], 1)
+
+
+class MigrazioneTest(unittest.TestCase):
+    def test_chiave_vecchia_ricreata(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        self.addCleanup(db.close)
+        with db:
+            db.execute(pr.SCHEMA_ATTESE.replace(", t_ingresso))", "))"))
+            db.execute(pr.SCHEMA_REALISTICO.replace(", t_ingresso))", "))"))
+            db.execute("""CREATE TABLE prezzo_pianificati(segnale_id INTEGER PRIMARY KEY, controlli INTEGER, creato REAL)""")
+            db.execute("""INSERT INTO prezzo_attese(segnale_id,ruolo,lato,uscita,t0,t_obiettivo,t_ingresso,simbolo)
+                VALUES(1,'controllo','uscita','A',100,220,40,'ACME')""")
+            db.execute("INSERT INTO prezzo_pianificati VALUES(1,5,0)")
+        pr.prepara(db)
+        pr.prepara(db)
+        chiave = [c[1] for c in sorted(db.execute("PRAGMA table_info(prezzo_attese)"), key=lambda c: c[5]) if c[5]]
+        self.assertEqual(chiave, ["segnale_id", "ruolo", "lato", "uscita", "t0", "t_ingresso"])
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM prezzo_attese").fetchone()[0], 1)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM prezzo_pianificati").fetchone()[0], 0)
+        with db:   # stessa uscita, altro ingresso: ora entra
+            db.execute("""INSERT INTO prezzo_attese(segnale_id,ruolo,lato,uscita,t0,t_obiettivo,t_ingresso,simbolo)
+                VALUES(1,'controllo','uscita','A',100,220,45,'ACME')""")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM prezzo_attese").fetchone()[0], 2)
+        self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='ix_attese_stato'").fetchone())
 
 
 class MotoreTest(unittest.TestCase):
